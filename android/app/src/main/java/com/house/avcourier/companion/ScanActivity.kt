@@ -111,8 +111,10 @@ class ScanActivity : AppCompatActivity() {
         fromSheet = n
         reading = true
         bg({
-            val bytes = contentResolver.openInputStream(u)?.use { it.readBytes() } ?: throw IllegalStateException("the file could not be opened")
-            if (bytes.size > 10 * 1024 * 1024) throw IllegalStateException("it is larger than 10 MB")
+            // Streamed with a cap: an oversized or hostile file is refused while reading,
+            // not after it has been loaded into memory whole.
+            val bytes = contentResolver.openInputStream(u)?.use { Sheet.readCapped(it) }
+                ?: throw IllegalStateException("the file could not be opened")
             if (Sheet.readsOnPhone(n, type)) Sheet.read(bytes, n) else { forPc = n to bytes; null }
         }) { r, err ->
             reading = false
@@ -120,7 +122,10 @@ class ScanActivity : AppCompatActivity() {
                 err != null -> { toast("Could not read the spreadsheet: $err"); finish() }
                 forPc != null -> render()
                 r == null || r.rows == 0 -> { toast("No rows found in the spreadsheet."); finish() }
-                else -> { box.setText(r.text); render() }
+                else -> {
+                    if (n.endsWith(".xlsm", ignoreCase = true)) toast("Macro-enabled spreadsheet: only its rows were read, macros are never run.")
+                    box.setText(r.text); render()
+                }
             }
         }
     }
@@ -148,6 +153,7 @@ class ScanActivity : AppCompatActivity() {
         forPc?.let { (name, _) ->
             content.addView(label(name, 15f, bold = true))
             content.addView(label("The phone cannot read this kind of spreadsheet (old Excel .xls, .xlsb or OpenDocument .ods). The PC can: it is sent there as it is, and the request shows on the PC and here once it is read.", 13f, muted = true))
+            if (name.endsWith(".xlsb", ignoreCase = true)) content.addView(label("⚠ This kind of spreadsheet can carry macros. Only send it to the PC if you trust where it came from.", 13f))
             content.addView(label("Who asked", 15f, bold = true))
             content.addView(who)
             content.addView(buttons(button(if (sending) "Sending…" else "Send to the PC") { sendToPc() }))

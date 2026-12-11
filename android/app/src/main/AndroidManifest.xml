@@ -98,6 +98,15 @@
             android:exported="false"
             android:parentActivityName=".MainActivity" />
 
+        <!-- "I sent it" on a tap-to-send notification. -->
+        <receiver
+            android:name=".SendActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.house.avcourier.companion.MARK_SENT" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".CatchService"
             android:exported="true"

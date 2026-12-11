@@ -77,17 +77,46 @@ object Notifications {
             .setAutoCancel(true))
     }
 
-    /** Android does not let a background app open WhatsApp: this notification does it on a tap. */
-    fun tapToSend(ctx: Context, chat: String, text: String, open: Intent) {
-        val code = (chat + text).hashCode()
+    /**
+     * Android does not let a background app open WhatsApp: this notification does it on a tap.
+     * Until then the message is only tap-to-send-pending, not delivered; "I sent it" lets
+     * the user close the loop so the PC stops reminding.
+     */
+    fun tapToSend(ctx: Context, chat: String, text: String, open: Intent, sendId: String? = null) {
+        val code = (sendId ?: (chat + text)).hashCode()
         val pi = PendingIntent.getActivity(ctx, code, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        post(ctx, code, NotificationCompat.Builder(ctx, SEND)
+        val b = NotificationCompat.Builder(ctx, SEND)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Tap to send to $chat")
             .setContentText(text.split('\n')[0])
             .setStyle(NotificationCompat.BigTextStyle().bigText("$text\n\nOpens WhatsApp with this filled in: tap Send. (Also copied.)"))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(pi)
-            .setAutoCancel(true))
+            .setAutoCancel(true)
+        if (sendId != null) {
+            val mark = Intent(ctx, SendActionReceiver::class.java)
+                .setAction(SendActionReceiver.MARK_SENT).putExtra(SendActionReceiver.ID, sendId)
+            b.addAction(0, "I sent it", PendingIntent.getBroadcast(
+                ctx, code, mark, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+        }
+        post(ctx, code, b)
+    }
+}
+
+/** The "I sent it" button on a tap-to-send notification: tell the PC it really went out. */
+class SendActionReceiver : android.content.BroadcastReceiver() {
+    companion object {
+        const val MARK_SENT = "com.house.avcourier.companion.MARK_SENT"
+        const val ID = "sendId"
+    }
+
+    override fun onReceive(ctx: Context, intent: Intent) {
+        if (intent.action != MARK_SENT) return
+        val id = intent.getStringExtra(ID) ?: return
+        NotificationManagerCompat.from(ctx).cancel(id.hashCode())
+        val pending = goAsync()
+        Thread {
+            try { App.instance.pc.markSent(id) } finally { pending.finish() }
+        }.start()
     }
 }

@@ -116,6 +116,7 @@ fun AppCompatActivity.screen(body: View, back: Boolean = false): MaterialToolbar
  */
 fun AppCompatActivity.showPcLink(pc: PcLink, paired: Boolean) {
     val (dot, text) = when {
+        pc.protocolProblem != null -> 0xFFF87171.toInt() to "Update needed (see PC tab)"
         pc.connected -> 0xFF4ADE80.toInt() to "PC connected"
         paired -> 0xFFFBBF24.toInt() to "PC not reachable"
         else -> 0xFFCBD5E1.toInt() to "Not paired with a PC"

@@ -122,6 +122,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun linkLine() = label(
         when {
+            app.pc.protocolProblem != null -> "⚠ ${app.pc.protocolProblem}"
             !app.prefs.paired -> "Not paired with the PC: requests stay on this phone."
             app.pc.connected -> "Connected to the PC."
             else -> "PC not reachable: showing what it last sent. Replies go out from this phone."
@@ -134,7 +135,9 @@ class MainActivity : AppCompatActivity() {
     private var reqTab = "open"
     private val cats = listOf("open" to "Open", "maybe" to "Maybe", "progress" to "In progress", "done" to "Done", "all" to "All")
     private fun catOf(status: String) = when (status) {
-        "new", "attention" -> "open"; "maybe" -> "maybe"; "copying", "ready" -> "progress"; "replied", "delivered", "closed" -> "done"; else -> "other"
+        // An opened/tap-to-send reply is not delivered: it stays open and reminded.
+        "new", "attention", "opened-unconfirmed", "tap-to-send-pending" -> "open"
+        "maybe" -> "maybe"; "copying", "ready" -> "progress"; "replied", "delivered", "closed" -> "done"; else -> "other"
     }
     private fun inTab(status: String) = reqTab == "all" || catOf(status) == reqTab
 
@@ -193,6 +196,7 @@ class MainActivity : AppCompatActivity() {
                     if (r.status == "dismissed") label(meta, 13f, muted = true) else tickRow("local:${r.id}", meta),
                     label(r.summary, bold = r.status == "new"),
                     label(when {
+                        r.deadLetter -> "⚠ Could not hand to the PC: kept on this phone (open it to try again)"
                         r.status == "maybe" -> "Maybe a request"
                         r.status != "new" -> statusText(r.status)
                         r.pending.isNotEmpty() -> "Waiting to reach the PC"
@@ -281,6 +285,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun statusText(s: String) = when (s) {
         "new" -> "New"; "dismissed" -> "Not a request"; "replied" -> "Replied"; "delivered" -> "Told"; "closed" -> "Closed"; "attention" -> "Copy had errors"; "maybe" -> "Maybe a request"; "copying" -> "Copying"; "ready" -> "Copy finished, not told yet"
+        "opened-unconfirmed" -> "Reply opened, not confirmed sent"; "tap-to-send-pending" -> "Reply waiting for a tap to send"
         else -> s.replaceFirstChar { it.uppercase() }
     }
 
@@ -503,6 +508,14 @@ class MainActivity : AppCompatActivity() {
             ),
             if (p.paired) button("Unpair", outlined = true) { confirm("Unpair", "Forget this PC? It will need a new code.", "Unpair") { app.pc.unpair(); render() } } else android.view.View(this),
         ))
+        app.pc.protocolProblem?.let { content.addView(card(label("⚠ $it"))) }
+        if (app.pc.stateError.isNotEmpty()) content.addView(card(label(app.pc.stateError, 13f, muted = true)))
+        app.inbox.quarantined?.let {
+            content.addView(card(label("The phone inbox file was damaged and kept as ${it.name}; nothing was overwritten.", 13f, muted = true)))
+        }
+        app.pc.ledger.quarantined?.let {
+            content.addView(card(label("The send record file was damaged and kept as ${it.name}.", 13f, muted = true)))
+        }
         content.addView(card(
             label("Catching requests", 17f, bold = true),
             label(if (CatchService.enabled(this)) "Notification access: allowed ✓" else "Notification access: not allowed yet"),
@@ -525,24 +538,46 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle("Pair with the PC")
             .setView(vbox(host, port, code).apply { setPadding(dp(20), dp(8), dp(20), 0) })
             .setPositiveButton("Pair") { _, _ ->
-                doPair(host.text.toString().split(',').map { it.trim() }.filter { it.isNotEmpty() }, port.text.toString().toIntOrNull() ?: 8765, code.text.toString())
+                val hosts = host.text.toString().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                when (val parsed = Hosts.offer(hosts, port.text.toString().toIntOrNull() ?: Hosts.DEFAULT_PORT, code.text.toString())) {
+                    is Hosts.Parsed.Bad -> toast(parsed.reason)
+                    is Hosts.Parsed.Ok -> confirmPair(parsed.offer)
+                }
             }
             .setNegativeButton("Cancel", null).show()
     }
 
-    /** avcourier://pair?h=192.168.1.20,10.0.0.4&p=8765&c=123456 */
+    /**
+     * avcourier://pair?h=192.168.1.20,100.64.0.4&p=8765&c=123456
+     * A link like this can come from anywhere, so it is validated strictly (Hosts.kt:
+     * private/local/Tailscale addresses only) and the user confirms every host and
+     * the port before the phone contacts anything.
+     */
     private fun pairFrom(u: Uri) {
-        if (u.scheme != "avcourier" || u.host != "pair") return toast("That is not an AV Courier pairing code.")
-        val hosts = (u.getQueryParameter("h") ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        val code = u.getQueryParameter("c") ?: ""
-        if (hosts.isEmpty() || code.isEmpty()) return toast("The code has no PC address. Type the code instead.")
-        doPair(hosts, u.getQueryParameter("p")?.toIntOrNull() ?: 8765, code)
+        when (val parsed = Hosts.parseLink(u.toString())) {
+            is Hosts.Parsed.Bad -> toast(parsed.reason)
+            is Hosts.Parsed.Ok -> confirmPair(parsed.offer)
+        }
     }
 
-    private fun doPair(hosts: List<String>, port: Int, code: String) {
-        if (hosts.isEmpty()) return toast("Type the PC address shown under the code.")
+    private fun confirmPair(offer: Hosts.Offer) {
+        val replacing = if (app.prefs.paired) "\n\nThis replaces the PC this phone is paired with now (${app.prefs.hosts.joinToString(" / ")}:${app.prefs.port})." else ""
+        AlertDialog.Builder(this)
+            .setTitle("Pair with this PC?")
+            .setMessage(
+                "AV Courier on the PC at:\n\n" +
+                    offer.hosts.joinToString("\n") { "• $it : ${offer.port}" } +
+                    "\n\nOnly pair if these are your PC's addresses, shown in AV Courier → Settings → Phone. " +
+                    "The paired PC can ask this phone to send WhatsApp messages and hand it requests.$replacing",
+            )
+            .setPositiveButton("Pair") { _, _ -> doPair(offer) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun doPair(offer: Hosts.Offer) {
         toast("Pairing…")
-        bg({ app.pc.pair(hosts, port, code) }) { problem, err ->
+        bg({ app.pc.pair(offer.hosts, offer.port, offer.code) }) { problem, err ->
             val msg = err ?: problem
             if (msg != null) toast(msg) else { toast("Paired with the PC ✓"); app.pc.forwardPending(); refresh() }
         }

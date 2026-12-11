@@ -2,6 +2,8 @@ package com.house.avcourier.companion
 
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.math.BigDecimal
 import java.time.LocalDate
 import java.util.zip.ZipInputStream
@@ -17,6 +19,19 @@ import javax.xml.parsers.DocumentBuilderFactory
  */
 object Sheet {
     const val MAX_ROWS = 150
+
+    // A shared spreadsheet is untrusted input. Everything is capped while it is read,
+    // not after it has been materialised: file size, zip entries and their expanded
+    // size, sheets, rows, columns, shared strings and cell text.
+    const val MAX_BYTES = 10 * 1024 * 1024
+    const val MAX_ZIP_ENTRIES = 512
+    const val MAX_ENTRY_BYTES = 20 * 1024 * 1024
+    const val MAX_EXPANDED_BYTES = 50 * 1024 * 1024
+    const val MAX_SHEETS = 32
+    const val MAX_PARSED_ROWS = 10_000
+    const val MAX_COLUMNS = 64
+    const val MAX_SHARED_STRINGS = 100_000
+    const val MAX_CELL_CHARS = 10_000
     private val ANY = Regex("""\.(xlsx|xlsm|xls|xlsb|csv|tsv|ods)$""", RegexOption.IGNORE_CASE)
     private val HERE = Regex("""\.(xlsx|xlsm|csv|tsv)$""", RegexOption.IGNORE_CASE)
     private val TYPES = Regex("spreadsheet|excel|csv|comma-separated|tab-separated", RegexOption.IGNORE_CASE)
@@ -49,9 +64,23 @@ object Sheet {
 
     /** Reads [bytes] of a file called [name]; throws with a readable message when it cannot. */
     fun read(bytes: ByteArray, name: String): Result {
+        if (bytes.size > MAX_BYTES) throw IllegalArgumentException("it is larger than ${MAX_BYTES / 1024 / 1024} MB")
         val sheets = if (Regex("""\.(csv|tsv)$""", RegexOption.IGNORE_CASE).containsMatchIn(name) || !isZip(bytes)) listOf(csv(String(bytes, Charsets.UTF_8).removePrefix("﻿")))
             else xlsx(bytes)
         return lines(sheets)
+    }
+
+    /** Reads at most [MAX_BYTES] from [input] (streaming: an oversized file is refused early). */
+    fun readCapped(input: InputStream, max: Int = MAX_BYTES): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (out.size() + n > max) throw IllegalArgumentException("it is larger than ${max / 1024 / 1024} MB")
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     fun lines(sheets: List<List<List<Cell?>>>): Result {
@@ -86,7 +115,8 @@ object Sheet {
         var quoted = false
         var wasQuoted = false
         fun endField() {
-            val s = f.toString()
+            if (row.size >= MAX_COLUMNS) { f.setLength(0); wasQuoted = false; return }
+            val s = f.toString().take(MAX_CELL_CHARS)
             row.add(if (s.isEmpty()) null else if (!wasQuoted && Regex("""^-?\d+(\.\d+)?$""").matches(s.trim())) Cell.Num(s.trim().toDouble()) else Cell.Text(s))
             f.setLength(0); wasQuoted = false
         }
@@ -94,38 +124,54 @@ object Sheet {
         while (i < text.length) {
             val ch = text[i]
             when {
-                quoted && ch == '"' && text.getOrNull(i + 1) == '"' -> { f.append('"'); i++ }
+                quoted && ch == '"' && text.getOrNull(i + 1) == '"' -> { if (f.length < MAX_CELL_CHARS) f.append('"'); i++ }
                 ch == '"' && (quoted || f.isEmpty()) -> { quoted = !quoted; wasQuoted = true }
-                quoted -> f.append(ch)
+                quoted -> if (f.length < MAX_CELL_CHARS) f.append(ch)
                 ch == sep -> endField()
                 ch == '\r' -> {}
-                ch == '\n' -> { endField(); rows.add(row); row = ArrayList() }
-                else -> f.append(ch)
+                ch == '\n' -> { endField(); if (rows.size < MAX_PARSED_ROWS) rows.add(row); row = ArrayList() }
+                else -> if (f.length < MAX_CELL_CHARS) f.append(ch)
             }
             i++
         }
-        if (f.isNotEmpty() || row.isNotEmpty()) { endField(); rows.add(row) }
+        if ((f.isNotEmpty() || row.isNotEmpty()) && rows.size < MAX_PARSED_ROWS) { endField(); rows.add(row) }
         return rows
     }
 
     // ---------------------------------------------------------------- .xlsx
     private val BUILTIN_DATES = (14..22).toSet() + setOf(27, 30, 36, 45, 46, 47, 50, 57)
 
+    // Only the parts a workbook's sheets are read from; macros, media, embeddings and
+    // anything else in the zip are never even expanded.
+    private val PART = Regex("""xl/(workbook\.xml|styles\.xml|sharedStrings\.xml|_rels/workbook\.xml\.rels|worksheets/[^/]+\.xml)""")
+
     fun xlsx(bytes: ByteArray): List<List<List<Cell?>>> {
+        if (bytes.size > MAX_BYTES) throw IllegalArgumentException("it is larger than ${MAX_BYTES / 1024 / 1024} MB")
         val parts = HashMap<String, ByteArray>()
+        var entries = 0
+        var expanded = 0L
         ZipInputStream(ByteArrayInputStream(bytes)).use { z ->
             while (true) {
                 val e = z.nextEntry ?: break
-                if (!e.isDirectory && (e.name.endsWith(".xml") || e.name.endsWith(".rels"))) parts[e.name.removePrefix("/")] = z.readBytes()
+                if (++entries > MAX_ZIP_ENTRIES) throw IllegalArgumentException("the spreadsheet has too many parts")
+                val name = e.name.removePrefix("/")
+                if (e.isDirectory || !PART.matches(name)) continue
+                if (name in parts) throw IllegalArgumentException("the spreadsheet repeats a part ($name)")
+                val data = readCapped(z, MAX_ENTRY_BYTES)
+                expanded += data.size
+                if (expanded > MAX_EXPANDED_BYTES) throw IllegalArgumentException("the spreadsheet expands too large")
+                parts[name] = data
             }
         }
         val wb = parts["xl/workbook.xml"]?.let(::xml) ?: throw IllegalArgumentException("Not an Excel workbook")
         val rels = parts["xl/_rels/workbook.xml.rels"]?.let(::xml)?.let { d ->
             d.byTag("Relationship").associate { it.getAttribute("Id") to it.getAttribute("Target") }
         }.orEmpty()
-        val shared = parts["xl/sharedStrings.xml"]?.let(::xml)?.byTag("si")?.map { si -> si.byTag("t").joinToString("") { it.textContent } }.orEmpty()
+        val shared = parts["xl/sharedStrings.xml"]?.let(::xml)?.byTag("si")
+            ?.take(MAX_SHARED_STRINGS)
+            ?.map { si -> si.byTag("t").joinToString("") { it.textContent }.take(MAX_CELL_CHARS) }.orEmpty()
         val dateStyles = parts["xl/styles.xml"]?.let(::xml)?.let(::dateStyles).orEmpty()
-        return wb.byTag("sheet").mapNotNull { s ->
+        return wb.byTag("sheet").take(MAX_SHEETS).mapNotNull { s ->
             // r:id, whatever the prefix is called in this file.
             val id = (0 until s.attributes.length).map { s.attributes.item(it) }.firstOrNull { it.nodeName.endsWith(":id") }?.nodeValue
             val target = rels[id] ?: return@mapNotNull null
@@ -139,7 +185,7 @@ object Sheet {
         val custom = d.byTag("numFmt").filter { f ->
             val code = f.getAttribute("formatCode").replace(Regex("""\[[^]]*]|"[^"]*"|\\."""), "")
             Regex("[dy]", RegexOption.IGNORE_CASE).containsMatchIn(code) || Regex("m", RegexOption.IGNORE_CASE).containsMatchIn(code) && !Regex("[hs]", RegexOption.IGNORE_CASE).containsMatchIn(code)
-        }.map { it.getAttribute("numFmtId").toInt() }.toSet()
+        }.mapNotNull { it.getAttribute("numFmtId").toIntOrNull() }.toSet()
         val xfs = d.byTag("cellXfs").firstOrNull()?.childElements("xf").orEmpty()
         return xfs.indices.filter { i -> xfs[i].getAttribute("numFmtId").toIntOrNull()?.let { it in BUILTIN_DATES || it in custom } == true }.toSet()
     }
@@ -147,15 +193,17 @@ object Sheet {
     private fun rows(d: Element, shared: List<String>, dates: Set<Int>): List<List<Cell?>> {
         val out = ArrayList<List<Cell?>>()
         for (r in d.byTag("row")) {
+            if (out.size >= MAX_PARSED_ROWS) break
             val row = ArrayList<Cell?>()
             for (c in r.childElements("c")) {
                 val col = column(c.getAttribute("r")) ?: row.size
+                if (col >= MAX_COLUMNS) continue // a far-out column reference must not pad a huge row
                 while (row.size < col) row.add(null)
                 val v = c.childElements("v").firstOrNull()?.textContent
                 val cell: Cell? = when (c.getAttribute("t")) {
                     "s" -> v?.toIntOrNull()?.let { shared.getOrNull(it) }?.let { Cell.Text(it) }
-                    "inlineStr" -> c.byTag("t").joinToString("") { it.textContent }.takeIf { it.isNotEmpty() }?.let { Cell.Text(it) }
-                    "str", "e" -> v?.let { Cell.Text(it) }
+                    "inlineStr" -> c.byTag("t").joinToString("") { it.textContent }.take(MAX_CELL_CHARS).takeIf { it.isNotEmpty() }?.let { Cell.Text(it) }
+                    "str", "e" -> v?.take(MAX_CELL_CHARS)?.let { Cell.Text(it) }
                     "b" -> v?.let { Cell.Text(if (it == "1") "true" else "false") }
                     else -> v?.toDoubleOrNull()?.let { n ->
                         if (c.getAttribute("s").toIntOrNull() in dates) Cell.Day(LocalDate.of(1899, 12, 30).plusDays(Math.floor(n + 1e-6).toLong())) else Cell.Num(n)
@@ -168,15 +216,43 @@ object Sheet {
         return out
     }
 
-    // "C12" -> 2
+    // "C12" -> 2 (null for a reference too far out to be a real column here)
     private fun column(ref: String): Int? {
         val letters = ref.takeWhile { it.isLetter() }.uppercase()
         if (letters.isEmpty()) return null
+        if (letters.length > 3) return MAX_COLUMNS // beyond the cap: skipped by the caller
         return letters.fold(0) { n, ch -> n * 26 + (ch - 'A' + 1) } - 1
     }
 
-    private fun xml(b: ByteArray): Element = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = false }
-        .newDocumentBuilder().parse(ByteArrayInputStream(b)).documentElement
+    /**
+     * Workbook XML, with the parser locked down: no DOCTYPE at all (a real .xlsx never
+     * has one), so no internal entities to expand and no external entities to fetch.
+     * The byte scan makes that hold even where a parser ignores the feature flags.
+     */
+    private fun xml(b: ByteArray): Element {
+        val head = String(b, 0, minOf(b.size, MAX_ENTRY_BYTES), Charsets.UTF_8)
+        if (Regex("""<!\s*(DOCTYPE|ENTITY)""", RegexOption.IGNORE_CASE).containsMatchIn(head)) {
+            throw IllegalArgumentException("the spreadsheet contains XML declarations this phone will not read")
+        }
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = false
+            isXIncludeAware = false
+            isExpandEntityReferences = false
+            for ((feature, on) in listOf(
+                "http://apache.org/xml/features/disallow-doctype-decl" to true,
+                "http://xml.org/sax/features/external-general-entities" to false,
+                "http://xml.org/sax/features/external-parameter-entities" to false,
+                "http://apache.org/xml/features/nonvalidating/load-external-dtd" to false,
+                "http://javax.xml.XMLConstants/feature/secure-processing" to true,
+            )) {
+                try { setFeature(feature, on) } catch (e: Exception) { /* the scan above still holds */ }
+            }
+            // By name, not javax.xml.XMLConstants: those constants are not on every Android version.
+            try { setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "") } catch (e: Exception) { }
+            try { setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "") } catch (e: Exception) { }
+        }
+        return factory.newDocumentBuilder().parse(ByteArrayInputStream(b)).documentElement
+    }
 
     private fun Element.byTag(tag: String): List<Element> {
         val nl = getElementsByTagName(tag)

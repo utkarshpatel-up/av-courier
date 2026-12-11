@@ -26,17 +26,21 @@ class Prefs(ctx: Context) {
         set(v) {
             val e = secure?.edit() ?: return
             if (v == null) e.remove("token") else e.putString("token", v)
-            e.apply()
+            e.commit() // pairing must survive the process dying right after
         }
 
-    /** PC addresses from the pairing code, the one that last worked first. */
+    /**
+     * PC addresses from the pairing code, the one that last worked first. Only private,
+     * local or Tailscale addresses are kept (Hosts.kt), on the way in and on the way out,
+     * so a stored or tampered value cannot redirect the token to a public server.
+     */
     var hosts: List<String>
-        get() = (p.getString("hosts", "") ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        set(v) = p.edit().putString("hosts", v.distinct().joinToString(",")).apply()
+        get() = (p.getString("hosts", "") ?: "").split(',').mapNotNull { Hosts.clean(it) }.distinct()
+        set(v) { p.edit().putString("hosts", v.mapNotNull { Hosts.clean(it) }.distinct().joinToString(",")).commit() }
 
     var port: Int
-        get() = p.getInt("port", 8765)
-        set(v) = p.edit().putInt("port", v).apply()
+        get() = p.getInt("port", Hosts.DEFAULT_PORT).takeIf { Hosts.validPort(it) } ?: Hosts.DEFAULT_PORT
+        set(v) { if (Hosts.validPort(v)) p.edit().putInt("port", v).commit() }
 
     var remindMin: Int
         get() = p.getInt("remindMin", 60)

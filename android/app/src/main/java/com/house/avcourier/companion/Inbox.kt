@@ -7,12 +7,31 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArraySet
 
-/** A message waiting to be handed to the PC. */
-class Pending(val externalId: String, val text: String, val at: Long) {
+/**
+ * A message waiting to be handed to the PC. It stays here until the PC explicitly
+ * acknowledges it; refusals count attempts with backoff, and after
+ * [ForwardPolicy.MAX_ATTEMPTS] it is dead-lettered — kept and shown, never deleted.
+ */
+class Pending(
+    val externalId: String,
+    val text: String,
+    val at: Long,
+    var attempts: Int = 0,
+    var nextTryAt: Long = 0,
+    var lastError: String? = null,
+    var dead: Boolean = false,
+) {
     fun toJson() = JSONObject().put("externalId", externalId).put("text", text).put("at", at)
+        .put("attempts", attempts).put("nextTryAt", nextTryAt)
+        .put("lastError", lastError ?: JSONObject.NULL).put("dead", dead)
 
     companion object {
-        fun from(o: JSONObject) = Pending(o.getString("externalId"), o.getString("text"), o.getLong("at"))
+        fun from(o: JSONObject) = Pending(
+            o.getString("externalId"), o.getString("text"), o.getLong("at"),
+            attempts = o.optInt("attempts"), nextTryAt = o.optLong("nextTryAt"),
+            lastError = if (o.isNull("lastError")) null else o.optString("lastError").ifEmpty { null },
+            dead = o.optBoolean("dead"),
+        )
     }
 }
 
@@ -36,6 +55,8 @@ class LocalRequest(
 ) {
     val open get() = status == "new"
     val summary get() = text.split('\n')[0].take(140)
+    /** Messages the PC has repeatedly refused: shown to the user, kept until they act. */
+    val deadLetter get() = pending.any { it.dead }
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("channel", channel).put("pkg", pkg).put("chat", chat).put("sender", sender)
@@ -73,6 +94,7 @@ class Inbox(ctx: Context) {
         const val MAYBE_SCORE = 15
         /** externalId prefix of requests read from a picture (the PC keeps them whatever their score). */
         const val SCAN = "scan:"
+        const val MAX_ITEMS = 500
     }
 
     class Added(val request: LocalRequest, val announce: Boolean)
@@ -128,7 +150,7 @@ class Inbox(ctx: Context) {
             history = mutableListOf("Caught on the phone (${m.channel})"),
         )
         items.add(0, r)
-        while (items.size > 500) items.removeAt(items.size - 1)
+        trimLocked()
         saveLocked()
         return Added(r, h.isRequest)
     }
@@ -145,6 +167,7 @@ class Inbox(ctx: Context) {
             history = mutableListOf(how),
         )
         items.add(0, r)
+        trimLocked()
         saveLocked()
         return r
     }
@@ -162,24 +185,63 @@ class Inbox(ctx: Context) {
         saveLocked()
     }
 
-    private fun load() {
-        try {
-            if (!file.exists()) return
-            val o = JSONObject(file.readText())
-            val arr = o.optJSONArray("items") ?: JSONArray()
-            for (i in 0 until arr.length()) items.add(LocalRequest.from(arr.getJSONObject(i)))
-            val s = o.optJSONArray("seen") ?: JSONArray()
-            for (i in 0 until s.length()) seen.add(s.getString(i))
-        } catch (e: Exception) {
-            // A damaged file starts a fresh inbox rather than stopping the app.
+    /** The user asked to try handing a dead-lettered request to the PC again. */
+    @Synchronized
+    fun retryDead(id: String) {
+        val r = items.find { it.id == id } ?: return
+        for (p in r.pending) if (p.dead) { p.dead = false; p.attempts = 0; p.nextTryAt = 0; p.lastError = null }
+        r.history.add("Trying to hand to the PC again")
+        saveLocked()
+    }
+
+    /**
+     * Keeps the inbox bounded by dropping only finished requests (replied/closed/
+     * dismissed, nothing waiting for the PC), oldest first. Open requests and
+     * unacknowledged messages are never silently deleted to make room.
+     */
+    private fun trimLocked() {
+        while (items.size > MAX_ITEMS) {
+            val victim = items.lastOrNull {
+                it.status in setOf("replied", "closed", "dismissed", "delivered") && it.pending.isEmpty()
+            } ?: return
+            items.remove(victim)
         }
+    }
+
+    /** Set when a damaged inbox file was quarantined at load (kept, and shown in the PC tab). */
+    var quarantined: File? = null
+        private set
+
+    private fun load() {
+        // A damaged file is quarantined (never overwritten by the next save) and the
+        // previous good copy is tried; one damaged request does not lose the rest.
+        val loaded = AtomicStore.read(file) { text ->
+            val o = JSONObject(text)
+            val arr = o.optJSONArray("items") ?: JSONArray()
+            val good = ArrayList<LocalRequest>()
+            val bad = JSONArray()
+            for (i in 0 until arr.length()) {
+                try { good.add(LocalRequest.from(arr.getJSONObject(i))) }
+                catch (e: Exception) { bad.put(arr.opt(i) ?: JSONObject.NULL) }
+            }
+            if (bad.length() > 0) {
+                try {
+                    AtomicStore.writeText(
+                        File(file.path + ".bad-items-" + System.currentTimeMillis()),
+                        bad.toString(),
+                    )
+                } catch (e: Exception) { /* the main file still holds them */ }
+            }
+            val s = o.optJSONArray("seen") ?: JSONArray()
+            good to (0 until s.length()).mapNotNull { s.optString(it).ifEmpty { null } }
+        }
+        quarantined = loaded.quarantined
+        loaded.value?.let { (good, seenIds) -> items.addAll(good); seen.addAll(seenIds) }
     }
 
     private fun saveLocked() {
         val o = JSONObject().put("items", JSONArray(items.map { it.toJson() })).put("seen", JSONArray(seen.toList()))
-        val tmp = File(file.path + ".tmp")
-        tmp.writeText(o.toString())
-        tmp.renameTo(file)
+        try { AtomicStore.writeText(file, o.toString()) } catch (e: Exception) { /* next save retries */ }
         for (l in listeners) l()
     }
 }

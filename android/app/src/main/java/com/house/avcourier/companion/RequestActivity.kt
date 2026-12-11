@@ -114,6 +114,17 @@ class RequestActivity : AppCompatActivity() {
             button("Not found", outlined = true) { notFound() },
             button("Write…", outlined = true) { compose("") },
         ))
+        if (local?.deadLetter == true) {
+            content.addView(card(
+                label("⚠ This could not be handed to the PC after several tries. It is kept on this phone, not deleted.", 13f),
+                button("Try handing to the PC again") {
+                    localId?.let { app.inbox.retryDead(it) }
+                    app.pc.forwardPending()
+                    toast("Trying again…")
+                    render()
+                },
+            ))
+        }
         content.addView(buttons(button("Done — close it", outlined = true) { close() }))
         val history = (local?.history ?: emptyList()) + (pcReq?.optJSONArray("history").objects().map { it.str("text") })
         if (history.isNotEmpty()) content.addView(label(history.takeLast(8).joinToString("\n"), 12f, muted = true))
@@ -198,11 +209,20 @@ class RequestActivity : AppCompatActivity() {
     private fun send(t: String) {
         if (live) {
             toast("Sending through the PC…")
-            bg({ app.pc.call("replyToRequest", pcId, t) }) { _, err ->
-                if (err == null) {
+            bg({ app.pc.call("replyToRequest", pcId, t) }) { res, err ->
+                // A v2 PC reports the real outcome; only "sent" closes the request.
+                val state = (res as? JSONObject)?.let { SendState.of(it.str("state")) }
+                if (err == null && (state == null || state == SendState.SENT)) {
                     localId?.let { id -> app.inbox.update(id) { it.status = "replied"; it.history.add("Replied through the PC") } }
                     toast("Sent ✓")
                     finish()
+                } else if (err == null) {
+                    localId?.let { id -> app.inbox.update(id) { it.history.add("Reply not confirmed sent (${state!!.wire}): still open") } }
+                    toast(when (state) {
+                        SendState.TAP_TO_SEND_PENDING -> "Not sent yet: tap the notification, then tap Send in WhatsApp."
+                        else -> "WhatsApp is open with the text filled in: tap Send. It is not marked replied until then."
+                    })
+                    render()
                 } else {
                     confirm("The PC could not send it", "$err\n\nSend it from this phone instead?", "Send from phone") { sendFromPhone(t) }
                 }
@@ -213,16 +233,27 @@ class RequestActivity : AppCompatActivity() {
     private fun sendFromPhone(t: String) {
         // WhatsApp: their words on top, so the reply is clearly about their message (email keeps the thread).
         val body = if (channel == "whatsapp") Sender.withQuote(t, pcReq?.str("text")?.ifBlank { null } ?: local?.text) else t
-        val out = Sender.send(this, channel, chat, body, pcReq?.str("subject") ?: local?.subject ?: "", from.str("address").ifBlank { null }, local?.pkg, foreground = true)
-        if (!out.ok) return toast(out.error ?: "Could not send")
-        localId?.let { id -> app.inbox.update(id) { it.status = "replied"; it.history.add("Replied from the phone (${out.route})") } }
-        // Tell the PC, when it can hear, so it does not remind you again.
-        if (live) bg({ app.pc.call("setRequest", pcId, JSONObject().put("status", "replied")) }) { _, _ -> }
-        toast(when (out.route) {
-            "phone-reply" -> "Sent from this phone ✓"
-            else -> "WhatsApp is open with the text filled in: tap Send."
-        })
-        if (out.route == "phone-reply") finish()
+        val out = Sender.send(this, channel, chat, body, pcReq?.str("subject") ?: local?.subject ?: "", from.str("address").ifBlank { null }, local?.pkg?.ifBlank { null }, foreground = true)
+        if (out.state == SendState.FAILED) return toast(out.error ?: "Could not send")
+        if (out.state == SendState.SENT) {
+            localId?.let { id -> app.inbox.update(id) { it.status = "replied"; it.history.add("Replied from the phone (${out.route})") } }
+            // Tell the PC, when it can hear, so it does not remind you again.
+            if (live) bg({ app.pc.call("setRequest", pcId, JSONObject().put("status", "replied")) }) { _, _ -> }
+            toast("Sent from this phone ✓")
+            finish()
+        } else {
+            // Opened or tap-to-send is not delivered: the request stays open (and
+            // reminded) until the message really goes out.
+            localId?.let { id -> app.inbox.update(id) { it.history.add("Reply opened on the phone, not confirmed sent (${out.state.wire})") } }
+            if (live) bg({
+                app.pc.call("setRequest", pcId, JSONObject().put("status", out.state.wire).put("sendState", out.state.wire))
+            }) { _, _ -> }
+            toast(when (out.state) {
+                SendState.TAP_TO_SEND_PENDING -> "Not sent yet: tap the notification, then tap Send in WhatsApp."
+                else -> "WhatsApp is open with the text filled in: tap Send. Not marked replied until then."
+            })
+            render()
+        }
     }
 
     private fun copySelected() {
