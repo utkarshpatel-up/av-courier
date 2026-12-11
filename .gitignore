@@ -9,3 +9,24 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+android/app/release/
+*.apk
+*.aab
+
+# Signing material and secrets: never commit these. Release signing is fed in
+# through environment variables / CI secrets (see README.md "Releases").
+*.keystore
+*.jks
+keystore.properties
+android/keystore.properties
+*.p12
+*.pfx
+*.p8
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+
+# Locally generated release checksums (CI generates the published copy)
+SHA256SUMS.txt

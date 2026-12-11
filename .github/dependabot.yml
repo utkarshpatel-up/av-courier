@@ -1,0 +1,27 @@
+# Dependency updates. Minor/patch updates are grouped; major bumps (Electron,
+# AGP, Gradle) arrive as their own PRs and need a real build/test pass before
+# merging. The vendored xlsx tarball in vendor/ is not covered: update it by
+# hand from SheetJS and note it in CHANGELOG.md.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      gradle-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
