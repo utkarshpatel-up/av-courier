@@ -430,6 +430,8 @@ class Catalog {
   }
   // Main can hand back a persisted rollback copy at startup.
   setRollback(o) { this._rollback = o ? validateCatalogJSON(o) : null; return this.rollbackInfo(); }
+  // The rollback copy as plain JSON for main to persist (null when none).
+  rollbackSnapshot() { return this._rollback ? clone(this._rollback) : null; }
 
   toJSON() { return { v: 4, sheets: this.sheets, files: this.files, importedAt: this.importedAt }; }
   static fromJSON(o) {

@@ -6,8 +6,9 @@
 // - light per-method schemas for the sensitive calls (secrets, catalogue
 //   import, paths, search);
 // - event channels allowlisted, listeners capped, unsubscribe returned.
-// Sender/frame validation still belongs in main (ipcMain handler must check
-// event.senderFrame is the app window) — preload cannot see the sender.
+// Sender/frame validation belongs in main (its ipcMain handler checks
+// event.senderFrame is the app window and re-checks this allowlist) —
+// preload cannot see the sender.
 let electron = {};
 try { electron = require('electron') || {}; } catch { electron = {}; }
 const { contextBridge, ipcRenderer, webUtils } = electron;
@@ -28,15 +29,17 @@ const METHODS = new Set([
   'setRequest', 'setSecret', 'setSettings', 'showWhatsApp', 'skip',
   'startPairing', 'state', 'syncInfo', 'syncNow', 'testClaude', 'testEmail',
   'testWhatsApp', 'unignoreSender', 'whatsappChats',
-  // Backend support added for catalogue preview/rollback, intake recovery and
-  // sync ambiguity/backfill: main must implement these names (or rename in both
-  // places) before the renderer can use them.
+  // Catalogue preview/rollback, intake recovery, sync ambiguity/backfill,
+  // pending-send actions and job preflight (all implemented in main.js).
+  // This list mirrors electron/methods.js; a test pins them together.
   'previewCatalogImport', 'commitCatalogImport', 'discardCatalogPreview',
-  'rollbackCatalog', 'catalogRollbackInfo',
+  'rollbackCatalog', 'rollbackCatalogImport', 'catalogRollbackInfo',
   'listIntakeRecovery', 'restoreIntake', 'splitIntake', 'mergeIntake', 'dismissIntake',
   'resolveSyncAmbiguity', 'syncBackfill', 'publishSyncSnapshot',
+  'pendingSends', 'markSendSent', 'markSendFailed', 'retrySend', 'cancelSend',
+  'preflightJob', 'previewJobMessage', 'pause', 'resume',
 ]);
-const CHANNELS = new Set(['queue', 'requests', 'activity', 'status', 'add-files', 'open-request', 'go']);
+const CHANNELS = new Set(['queue', 'requests', 'activity', 'status', 'add-files', 'open-request', 'go', 'sends', 'intakeRecovery']);
 const LIMITS = Object.freeze({
   maxArgs: 8,
   maxDepth: 10,
@@ -98,6 +101,11 @@ const SCHEMAS = {
   splitIntake: ([id]) => isStr(id, 100),
   dismissIntake: ([id]) => isStr(id, 100),
   mergeIntake: ([id, requestId]) => isStr(id, 100) && (requestId == null || isStr(requestId, 100)),
+  markSendSent: ([id]) => isStr(id, 100),
+  markSendFailed: ([id]) => isStr(id, 100),
+  cancelSend: ([id]) => isStr(id, 100),
+  retrySend: ([id, opts]) => isStr(id, 100) && (opts == null || typeof opts === 'object'),
+  preflightJob: ([o]) => isStr(o, 100) || (o != null && typeof o === 'object' && !Array.isArray(o)),
 };
 
 function validateCall(method, args) {
