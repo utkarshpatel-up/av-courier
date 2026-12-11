@@ -37,8 +37,32 @@ const firstName = (n) => String(n || '').replace(/\s*\(.*\)$/, '').split(/\s+/)[
 function jobVars(job, recipient) {
   return {
     name: firstName(recipient.name), job: job.name, files: job.count, done: job.done, failed: job.failed,
+    skipped: job.skipped ?? 0, verified: job.verified ?? 0,
+    skippedVerified: job.skippedVerified ?? 0, skippedUnverified: job.skippedUnverified ?? 0,
     size: fmtBytes(job.bytesTotal), dest: job.dest,
   };
+}
+
+// Truthful verification wording: the default template says "and verified",
+// which is only true when every file was verified (copied-and-checked, or
+// already there and hash-checked). Queue totals (verified / skippedVerified /
+// skippedUnverified from copyqueue._totals) decide; without totals (a preview)
+// the template stands as written.
+function verifiedWording(job, base) {
+  const hasTotals = [job.verified, job.skippedVerified, job.skippedUnverified].some((v) => Number.isFinite(v));
+  if (!hasTotals || job.status !== 'done' || !Number.isFinite(job.count)) return base;
+  const verified = job.verified || 0;
+  const skippedVerified = job.skippedVerified || 0;
+  const skippedUnverified = job.skippedUnverified || 0;
+  const allVerified = job.count > 0 && verified >= job.count && skippedUnverified === 0;
+  let out = base;
+  if (!allVerified) out = out.replace(/\s+and verified(?=\.|$)/im, '');
+  const lines = [];
+  if (skippedVerified) lines.push(`${skippedVerified} file${skippedVerified > 1 ? 's were' : ' was'} already at the destination and verified by hash, so ${skippedVerified > 1 ? 'they were' : 'it was'} skipped.`);
+  if (skippedUnverified) lines.push(`${skippedUnverified} file${skippedUnverified > 1 ? 's were' : ' was'} already at the destination and skipped without verification.`);
+  if (!allVerified && verified) lines.push(`${verified} of ${job.count} files verified.`);
+  if (!allVerified && !verified && !skippedUnverified) lines.push('The files were copied without verification.');
+  return lines.length ? `${out}\n${lines.join('\n')}` : out;
 }
 
 // "• Live Garba (Navratri,Garba), Adalaj, 17 Oct 2026 · Folder 3050 · DD-F-HD-3050-E
@@ -506,7 +530,9 @@ class Notifier {
   messageForJob(job, recipient) {
     const key = job.status === 'done' ? 'copyDone' : 'copyFailed';
     const base = fill(job.message && job.status === 'done' ? job.message : this.template(key), jobVars(job, recipient));
-    return base;
+    // A custom message is the user's own words: only the template gets the
+    // verified/skipped correction appended.
+    return job.message && job.status === 'done' ? base : verifiedWording(job, base);
   }
 
   // Tell every recipient of a finished job. Per-recipient idempotent: the
@@ -537,5 +563,5 @@ class Notifier {
   }
 }
 
-module.exports = { Notifier, TEMPLATES, fill, firstName, rowLine, jobVars, withQuote, quoteLine,
+module.exports = { Notifier, TEMPLATES, fill, firstName, rowLine, jobVars, verifiedWording, withQuote, quoteLine,
   SEND_STATUSES, PENDING_STATUSES, isPendingStatus, statusForRoute, classifyError, recipientKey, cleanRecipient };

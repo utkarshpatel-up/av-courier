@@ -5,15 +5,16 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { CopyQueue, fmtBytes } = require('./copyqueue');
 const { Catalog } = require('./catalog');
-const { analyse, searchRequest, requestAsks } = require('./extract');
-const { sendEmail, GmailWatcher } = require('./mail');
+const { analyse, searchRequest, requestAsks, recoveryRecord } = require('./extract');
+const { sendEmail, GmailWatcher, cursorKey } = require('./mail');
 const { WhatsApp } = require('./whatsapp');
 const { Notifier, TEMPLATES, fill, firstName, rowLine } = require('./notifier');
 const { DriveIndex, nameMatcher } = require('./locate');
 const { Remote } = require('./remote');
 const { RequestSync, FolderBackend, GmailBackend, findGoogleDrive } = require('./sync');
 const { GoogleAuth, readClientFile } = require('./google-auth');
-const { senderKey, ignoredReason } = require('./senders');
+const { senderKey, ignoredReason, ignoredMatch } = require('./senders');
+const { readJSONFile, writeJSONFile, quarantineFile, pruneHeld } = require('./statefile');
 const { Ocr } = require('./ocr');
 const { readSheet, isSheet } = require('./sheet');
 const { LogFile, clip } = require('./logfile');
@@ -33,8 +34,29 @@ const logf = new LogFile(path.join(DATA, 'logs'));
 logf.info(`AV Courier ${app.getVersion()} started on ${process.platform} ${require('os').release()}`);
 process.on('uncaughtException', (e) => logf.error('Uncaught', e));
 process.on('unhandledRejection', (e) => logf.error('Unhandled promise', e));
-const readJSON = (n, d) => { try { return JSON.parse(fs.readFileSync(file(n), 'utf8')); } catch { return d; } };
-const writeJSON = (n, v) => { fs.writeFileSync(file(n) + '.tmp', JSON.stringify(v)); fs.renameSync(file(n) + '.tmp', file(n)); };
+// State files: atomic writes with .bak/.bak.2 rotation; a corrupt file is
+// quarantined and recovered from its backups, never silently reset. Every
+// recovery is surfaced in Activity and state().stateRecovery.
+const stateRecoveries = [];
+let _recoveriesAnnounced = 0;
+const noteRecovery = (r) => {
+  stateRecoveries.unshift(r);
+  stateRecoveries.splice(50);
+  logf.error(`State file ${r.file}: ${r.error}${r.quarantinePath ? ` (kept as ${path.basename(r.quarantinePath)})` : ''}${r.recoveredFrom ? ` — recovered from ${path.basename(r.recoveredFrom)}` : ' — started from defaults'}`);
+};
+const readJSON = (n, d, opts) => readJSONFile(file(n), d, { ...opts, onRecovery: noteRecovery });
+const writeJSON = (n, v) => writeJSONFile(file(n), v);
+// Announce recoveries in Activity once activity()/push exist (startup reads
+// happen before both). Safe to call repeatedly: each recovery announced once.
+function announceRecoveries() {
+  const fresh = stateRecoveries.slice(0, stateRecoveries.length - _recoveriesAnnounced).reverse();
+  _recoveriesAnnounced = stateRecoveries.length;
+  for (const r of fresh) {
+    activity(r.recoveredFrom
+      ? `Recovered ${r.file} from its backup after it was damaged${r.quarantinePath ? ` (damaged copy kept as ${path.basename(r.quarantinePath)})` : ''}`
+      : `⚠ ${r.file} was damaged and could not be recovered${r.quarantinePath ? ` (kept as ${path.basename(r.quarantinePath)})` : ''}: it was restarted from defaults`);
+  }
+}
 
 const DEFAULTS = {
   copy: { verify: true, conflict: 'skip-same', bufferMB: 4, hash: 'md5' },
@@ -74,9 +96,106 @@ function activity(text) {
   push('activity', log);
 }
 
+// ---------------------------------------------------------------- intake recovery
+// Messages intake suppresses, groups or discards are held here (bounded,
+// persisted) so nothing vanishes silently: restore / split / merge / dismiss
+// from the Requests page. Records carry attachment names/counts only, so a
+// restore is text-only (noted in the restored request's history).
+let intakeRecovery = readJSON('intake-recovery.json', []);
+if (!Array.isArray(intakeRecovery)) intakeRecovery = [];
+function saveIntakeRecovery() {
+  const { kept, dropped } = pruneHeld(intakeRecovery, { max: 200, maxAgeMs: 90 * 86400000 });
+  intakeRecovery = kept;
+  // Also bound total held text, oldest dropped first.
+  let chars = intakeRecovery.reduce((a, r) => a + String(r.text || '').length, 0);
+  while (chars > 2 * 1024 * 1024 && intakeRecovery.length > 1) chars -= String(intakeRecovery.pop().text || '').length;
+  if (dropped) logf.warn(`Intake recovery pruned ${dropped} old held message(s)`);
+  writeJSON('intake-recovery.json', intakeRecovery);
+  push('intakeRecovery', intakeRecovery);
+}
+function recordIntake(msg, reason, extra = {}) {
+  const rec = recoveryRecord(msg, reason, extra);
+  const existing = intakeRecovery.find((r) => r.id === rec.id);
+  if (existing) {
+    existing.at = rec.at;
+    existing.seenCount = (existing.seenCount || 1) + 1;
+    if (rec.detail) existing.detail = rec.detail;
+    intakeRecovery = [existing, ...intakeRecovery.filter((r) => r !== existing)];
+    saveIntakeRecovery();
+    return existing;
+  }
+  rec.seenCount = 1;
+  intakeRecovery.unshift(rec);
+  saveIntakeRecovery();
+  return rec;
+}
+
+// ---------------------------------------------------------------- gmail state
+// Cursors per account+folder (mail.js), dead letters, and the persisted
+// external-id reservation set: an id is reserved before analysis, so a crash
+// or re-read cannot create the same request twice.
+let gmailState = readJSON('gmail-state.json', { cursors: {}, deadLetters: [], reserved: {} });
+if (!gmailState || typeof gmailState !== 'object' || Array.isArray(gmailState)) gmailState = { cursors: {}, deadLetters: [], reserved: {} };
+gmailState.cursors = gmailState.cursors && typeof gmailState.cursors === 'object' ? gmailState.cursors : {};
+gmailState.deadLetters = Array.isArray(gmailState.deadLetters) ? gmailState.deadLetters : [];
+gmailState.reserved = gmailState.reserved && typeof gmailState.reserved === 'object' ? gmailState.reserved : {};
+// Ids reserved by the Gmail watcher for the delivery now in flight: incoming()
+// must accept those, and suppress any other already-reserved id.
+const justReserved = new Set();
+function saveGmailState() {
+  gmailState.deadLetters = pruneHeld(gmailState.deadLetters, { max: 100, maxAgeMs: 180 * 86400000 }).kept;
+  const entries = Object.entries(gmailState.reserved)
+    .filter(([, at]) => Number.isFinite(at) && Date.now() - at <= 180 * 86400000)
+    .sort((a, b) => b[1] - a[1]).slice(0, 5000);
+  gmailState.reserved = Object.fromEntries(entries);
+  writeJSON('gmail-state.json', gmailState);
+}
+function reserveExternalId(id, meta = {}) {
+  if (!id) return true;
+  if (gmailState.reserved[id]) {
+    // Already reserved. If it never became a request or a held intake record
+    // (crash between reserving and intake), surface it instead of losing it:
+    // the mail itself is still in Gmail.
+    const known = requests.some((r) => r.externalId === id) || intakeRecovery.some((r) => r.externalId === id);
+    if (!known && !gmailState.deadLetters.some((d) => d.externalId === id)) {
+      gmailState.deadLetters.unshift({ at: Date.now(), externalId: id, uid: meta.uid ?? null,
+        account: meta.account || '', folder: meta.folder || '',
+        reason: 'reserved before intake but never became a request (the app may have stopped mid-read); the mail is still in Gmail', error: '' });
+      saveGmailState();
+      activity(`⚠ A Gmail message (uid ${meta.uid ?? '?'}) was reserved but never became a request; it is still in Gmail — see dead letters`);
+      push('status', channelStatus());
+    }
+    return false;
+  }
+  gmailState.reserved[id] = Date.now();
+  justReserved.add(id);
+  saveGmailState();
+  return true;
+}
+
 let catalog = new Catalog();
 const ocr = new Ocr(DATA);
-try { const c = readJSON('catalog.json', null); if (c) catalog = Catalog.fromJSON(c); } catch { /* re-import */ }
+// A saved catalogue that no longer validates is quarantined and recovered
+// from catalog.json.bak/.bak.2 (readJSONFile's validate hook), not silently
+// dropped. The rollback copy from the last import is restored too, so
+// "Undo last import" survives a restart.
+{
+  const saved = readJSON('catalog.json', null, { validate: (c) => { if (c) Catalog.fromJSON(c); } });
+  if (saved) { try { catalog = Catalog.fromJSON(saved); } catch (e) { noteRecovery({ file: 'catalog.json', at: Date.now(), error: e.message, quarantinePath: quarantineFile(file('catalog.json')), recoveredFrom: null }); } }
+  const rollback = readJSON('catalog-rollback.json', null);
+  if (rollback) {
+    try { catalog.setRollback(rollback); }
+    catch (e) { noteRecovery({ file: 'catalog-rollback.json', at: Date.now(), error: e.message, quarantinePath: quarantineFile(file('catalog-rollback.json')), recoveredFrom: null }); writeJSON('catalog-rollback.json', null); }
+  }
+}
+// Persist the live catalogue and its rollback copy together, always.
+function persistCatalog() {
+  writeJSON('catalog.json', catalog.toJSON());
+  writeJSON('catalog-rollback.json', catalog.rollbackSnapshot());
+  settings.catalog.files = catalog.files;
+  saveSettings();
+}
+const catalogStats = () => ({ ...catalog.stats(), rollbackAvailable: !!catalog.rollbackInfo() });
 
 let win, tray;
 let remote = null; // phone remote, set up below the api
@@ -84,6 +203,7 @@ const push = (ch, data) => {
   if (win && !win.isDestroyed()) win.webContents.send(ch, data);
   if (['queue', 'requests', 'activity', 'status', 'sends'].includes(ch)) remote?.broadcast(ch, data);
 };
+announceRecoveries();
 const toast = (title, body, onClick) => {
   if (!Notification.isSupported()) return;
   const n = new Notification({ title, body, silent: false });
@@ -137,7 +257,8 @@ queue.on('job-finished', async (job) => {
     tell('Copy cancelled', job.name, false, () => push('go', 'queue'));
     return;
   }
-  const summary = `${job.name}: ${job.done} of ${job.count} files${job.failed ? `, ${job.failed} failed` : ''}`;
+  const totals = queue._totals(queue.get(job.id) || job);
+  const summary = `${job.name}: ${totals.done} of ${totals.count} files${totals.failed ? `, ${totals.failed} failed` : ''}${totals.skipped ? `, ${totals.skipped} skipped (${totals.skippedVerified} verified, ${totals.skippedUnverified} unverified)` : ''}, ${totals.verified} verified`;
   logf.info(`Job ${job.status}`, { id: job.id, name: job.name, dest: job.dest, done: job.done, count: job.count, failed: job.failed, notify: (job.notify || []).map((n) => `${n.channel}:${n.chat || n.address || n.name}`), autoSend: job.autoSend });
   // One item of a request's checklist: tick it, and tell the requester once every item is through.
   const item = req?.checklist?.items.find((i) => i.id === job.itemId);
@@ -152,7 +273,7 @@ queue.on('job-finished', async (job) => {
   if (job.notify?.length && (job.autoSend ?? settings.notify.autoSend) && ok) {
     let results;
     try {
-      results = await notifier.jobFinished(job, { context: { kind: 'job', jobId: job.id, requestId: job.requestId || '' } });
+      results = await notifier.jobFinished({ ...job, ...totals }, { context: { kind: 'job', jobId: job.id, requestId: job.requestId || '' } });
     } catch (e) {
       activity(`Could not tell ${job.notify.map((n) => n.name).join(', ')}: ${e.message}`);
       results = job.notify.map((n) => ({ to: n.name, sent: false, pending: false, status: 'failed', error: e.message }));
@@ -196,7 +317,25 @@ const mailAuth = async () => (useGoogle() ? { accessToken: await google.token() 
 // Signed in with Google, the mailbox is always that account's.
 const mailUser = () => (useGoogle() && google.email) || settings.email.user;
 const mailReady = () => !!mailUser() && (useGoogle() ? google.signedIn : !!getSecret('gmail'));
-const mailCfg = () => ({ ...settings.email, user: mailUser(), saveLastUid: (u) => { settings.email.lastUid = u; saveSettings(); } });
+const mailCfg = () => ({
+  ...settings.email, user: mailUser(),
+  cursors: gmailState.cursors,
+  saveCursor: (cursor) => {
+    gmailState.cursors[cursorKey(cursor.account, cursor.folder)] = cursor;
+    saveGmailState();
+    if (settings.email.lastUid !== cursor.lastUid) { settings.email.lastUid = cursor.lastUid; saveSettings(); }
+  },
+  // Legacy hook the watcher still calls after saveCursor: memory only, the
+  // cursor above is the persisted truth.
+  saveLastUid: (u) => { settings.email.lastUid = u; },
+  onDeadLetter: (info) => {
+    gmailState.deadLetters.unshift({ at: info.at || Date.now(), uid: info.uid, account: info.account,
+      folder: info.folder, uidValidity: info.uidValidity, reason: info.reason, error: info.error || '' });
+    saveGmailState();
+    push('status', channelStatus());
+  },
+  reserveExternalId,
+});
 const sendMail = async (o) => sendEmail({ user: mailUser(), ...(await mailAuth()), ...o });
 const gmail = new GmailWatcher({ getConfig: mailCfg, getAuth: mailAuth, onMessage: (m) => incoming(m), log: activity });
 const whatsapp = new WhatsApp({
@@ -342,7 +481,7 @@ function sendSummaryLines(results) {
 function channelStatus() {
   return {
     whatsapp: whatsapp.status,
-    gmail: { status: gmail.status, error: gmail.lastError, lastCheck: gmail.lastCheck, hasPassword: !!getSecret('gmail'), login: settings.email.login, google: { signedIn: google.signedIn, email: google.email, hasClient: !!(settings.email.googleClientId && getSecret('googleClient')) } },
+    gmail: { status: gmail.status, error: gmail.lastError, lastCheck: gmail.lastCheck, deadLetters: gmailState.deadLetters.slice(0, 20), deadLetterCount: gmailState.deadLetters.length, hasPassword: !!getSecret('gmail'), login: settings.email.login, google: { signedIn: google.signedIn, email: google.email, hasClient: !!(settings.email.googleClientId && getSecret('googleClient')) } },
     ai: { hasKey: !!getSecret('anthropic') },
     drives: drives.status(),
     sync: sync && settings.sync.enabled ? sync.info() : null,
@@ -405,55 +544,147 @@ const senderLists = () => ({ verified: settings.whatsapp.verifiedChats, ignored:
 // The lists went to the phone too, so it filters its own notifications the same way.
 function ignoredChanged() { remote?.broadcast('ignored', senderLists()); push('status', channelStatus()); }
 
-async function incoming(msg) {
-  if (requests.some((r) => r.externalId === msg.externalId)) return;
-  // Verified businesses and ignored senders: never data requests.
-  if (ignoredReason(msg, senderLists())) return;
+// Build (and analyse) a request object without inserting it, so intake can
+// still discard it as small talk and restore can force it in.
+async function buildRequest(msg, historyText) {
   const now = Date.now();
-  // Already have it (same chat, same words): a re-read of the chat list must not add it again.
-  const same = (s) => String(s || '').replace(/[​-‏‪-‮⁦-⁩﻿]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
-  // A spreadsheet sent on its own (from the phone) is always a request of its own.
-  const sheetOnly = !!msg.files?.length && !String(msg.text || '').trim();
-  if (msg.channel === 'whatsapp' && !sheetOnly && requests.some((r) => r.channel === 'whatsapp' && r.from.chat === msg.from.chat && same(r.text).includes(same(msg.text)) && now - r.receivedAt < 7 * 86400000)) return;
-
-  // People send a request over several WhatsApp messages: join them.
-  if (msg.channel === 'whatsapp' && !sheetOnly) {
-    const open = requests.find((r) => r.channel === 'whatsapp' && r.from.chat === msg.from.chat && ['new', 'maybe'].includes(r.status) && now - r.lastAt < settings.whatsapp.groupWindowMin * 60000);
-    // The same message can come twice (notification, then chat list): keep it once.
-    const dup = open && open.text.replace(/\s+/g, ' ').includes(msg.text.replace(/\s+/g, ' ').slice(0, 80));
-    if (dup) return;
-    if (open) {
-      open.text += '\n' + msg.text;
-      open.lastAt = now;
-      open.hasMedia = open.hasMedia || msg.hasMedia;
-      await analyseRequest(open);
-      if (open.status === 'maybe' && open.analysis.isRequest) { open.status = 'new'; announce(open); }
-      return saveRequests();
-    }
-  }
-
   const req = {
     id: crypto.randomBytes(6).toString('hex'),
     channel: msg.channel, externalId: msg.externalId, from: msg.from, subject: msg.subject || '',
     text: msg.text, images: saveImages(msg.images || []), files: saveFiles(msg.files), hasMedia: !!msg.hasMedia,
     receivedAt: msg.receivedAt || now, lastAt: now, reply: msg.reply || null,
-    status: 'new', jobIds: [], history: [{ at: now, text: `Received on ${msg.channel}` }],
+    status: 'new', jobIds: [], history: [{ at: now, text: historyText || `Received on ${msg.channel}` }],
   };
   await analyseRequest(req);
-  if (!req.analysis.isRequest) {
-    // forced: read from a picture on the phone, so someone chose to add it.
-    const chosen = msg.channel === 'manual' || msg.forced;
-    if (chosen || req.images.length || req.files.length || req.analysis.score >= 15) req.status = chosen ? 'new' : 'maybe';
-    else return; // small talk: "ok", "thanks"
-  }
+  return req;
+}
+async function insertRequest(req, { announceIt = true } = {}) {
   requests.unshift(req);
   requests = requests.slice(0, 2000);
   saveRequests();
   // Already dealt with on another computer? Then it arrives marked, without an alert.
   if (sync?.pending.length) await sync.poll();
-  if (req.status === 'new' && msg.channel !== 'manual') announce(req);
+  if (announceIt && req.status === 'new' && req.channel !== 'manual') announce(req);
   return req;
 }
+
+// Every suppression path records a held intake-recovery record first (see
+// recordIntake): duplicate, ignored/verified sender, 7-day repeat, grouped
+// follow-up, low-score discard. opts.onSuppressed({ reason, intakeId,
+// relatedRequestId }) lets the phone path acknowledge definitively.
+async function incoming(msg, opts = {}) {
+  const reservedHere = !!(msg.externalId && justReserved.has(msg.externalId));
+  try {
+    return await incomingInner(msg, opts);
+  } catch (e) {
+    // Analysis failed after the Gmail watcher reserved this id: release the
+    // reservation so the watcher's retry (and eventual dead-letter) can run
+    // instead of the message being skipped as already-seen.
+    if (reservedHere && msg.externalId) { delete gmailState.reserved[msg.externalId]; saveGmailState(); }
+    recordIntake(msg, 'analysis-failed', { detail: e.message });
+    throw e;
+  } finally {
+    if (msg.externalId) justReserved.delete(msg.externalId);
+  }
+}
+
+async function incomingInner(msg, opts = {}) {
+  const suppress = (reason, extra = {}) => {
+    const rec = recordIntake(msg, reason, extra);
+    opts.onSuppressed?.({ reason, intakeId: rec.id, relatedRequestId: extra.relatedRequestId || null });
+    return null;
+  };
+  // Persisted reservation set, checked before any analysis: an id reserved by
+  // an earlier delivery (not the one in flight) is a duplicate.
+  if (msg.externalId && gmailState.reserved[msg.externalId] && !justReserved.has(msg.externalId)) {
+    return suppress('duplicate-suppressed', {
+      relatedRequestId: requests.find((r) => r.externalId === msg.externalId)?.id || null,
+      detail: 'external id already reserved',
+    });
+  }
+  const dupReq = msg.externalId ? requests.find((r) => r.externalId === msg.externalId) : null;
+  if (dupReq) return suppress('duplicate-suppressed', { relatedRequestId: dupReq.id, detail: 'same external id as an existing request' });
+  // Verified businesses and ignored senders: never data requests.
+  const ignored = ignoredMatch(msg, senderLists());
+  if (ignored.reason) {
+    return suppress(ignored.reason === 'verified business' ? 'verified-business' : 'ignored-sender',
+      { detail: ignored.strength === 'name-only' ? 'matched by sender name only' : ignored.reason });
+  }
+  const now = Date.now();
+  // Already have it (same chat, same words): a re-read of the chat list must not add it again.
+  const same = (s) => String(s || '').replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  // A spreadsheet sent on its own (from the phone) is always a request of its own.
+  const sheetOnly = !!msg.files?.length && !String(msg.text || '').trim();
+  if (msg.channel === 'whatsapp' && !sheetOnly) {
+    const repeat = requests.find((r) => r.channel === 'whatsapp' && r.from.chat === msg.from.chat && same(msg.text) && same(r.text).includes(same(msg.text)) && now - r.receivedAt < 7 * 86400000);
+    if (repeat) return suppress('duplicate-suppressed', { relatedRequestId: repeat.id, detail: 'same words from this chat within 7 days' });
+  }
+
+  // People send a request over several WhatsApp messages: join them. The
+  // follow-up is also held for recovery, so it can be split back out.
+  if (msg.channel === 'whatsapp' && !sheetOnly) {
+    const open = requests.find((r) => r.channel === 'whatsapp' && r.from.chat === msg.from.chat && ['new', 'maybe'].includes(r.status) && now - r.lastAt < settings.whatsapp.groupWindowMin * 60000);
+    // The same message can come twice (notification, then chat list): keep it once.
+    const dup = open && msg.text && open.text.replace(/\s+/g, ' ').includes(msg.text.replace(/\s+/g, ' ').slice(0, 80));
+    if (dup) return suppress('duplicate-suppressed', { relatedRequestId: open.id, detail: 'already part of the grouped request' });
+    if (open) {
+      const rec = recordIntake(msg, 'grouped-follow-up', { relatedRequestId: open.id, detail: `grouped into the open request from ${open.from.name}` });
+      opts.onSuppressed?.({ reason: 'grouped-follow-up', intakeId: rec.id, relatedRequestId: open.id });
+      open.text += '\n' + msg.text;
+      open.lastAt = now;
+      open.hasMedia = open.hasMedia || msg.hasMedia;
+      if (msg.externalId && !gmailState.reserved[msg.externalId]) { gmailState.reserved[msg.externalId] = now; saveGmailState(); }
+      await analyseRequest(open);
+      if (open.status === 'maybe' && open.analysis.isRequest) { open.status = 'new'; announce(open); }
+      saveRequests();
+      return open;
+    }
+  }
+
+  const req = await buildRequest(msg);
+  if (!req.analysis.isRequest) {
+    // forced: read from a picture on the phone, so someone chose to add it.
+    const chosen = msg.channel === 'manual' || msg.forced;
+    if (chosen || req.images.length || req.files.length || req.analysis.score >= 15) req.status = chosen ? 'new' : 'maybe';
+    else {
+      // Small talk: "ok", "thanks" — held for recovery, attachments not kept.
+      const held = suppress('low-score', { score: req.analysis.score, summary: req.analysis.summary, detail: 'read as small talk, not a data request' });
+      for (const f of [...req.images, ...req.files]) { try { fs.unlinkSync(f); } catch { /* already gone */ } }
+      return held;
+    }
+  }
+  if (msg.externalId && msg.channel !== 'manual' && !gmailState.reserved[msg.externalId]) {
+    gmailState.reserved[msg.externalId] = now;
+    saveGmailState();
+  }
+  return insertRequest(req);
+}
+
+// Restore a held intake record as its own request, forced in whatever its
+// score or sender. Text-only: records keep attachment names/counts, not the
+// attachments themselves.
+async function requestFromIntake(rec, historyText) {
+  const clash = rec.externalId && requests.some((r) => r.externalId === rec.externalId);
+  const req = await buildRequest({
+    channel: rec.channel, externalId: clash ? `${rec.externalId}#restored-${Date.now()}` : rec.externalId,
+    from: { name: rec.from.name, chat: rec.from.chat || undefined, address: rec.from.address || undefined },
+    subject: rec.subject, text: rec.text, images: [], files: [], hasMedia: rec.hasMedia,
+    receivedAt: rec.receivedAt, forced: true,
+  }, historyText);
+  const missing = [
+    rec.imageCount ? `${rec.imageCount} picture(s) were not kept` : '',
+    rec.fileNames?.length ? `spreadsheet(s) ${rec.fileNames.join(', ')} were not kept` : '',
+  ].filter(Boolean);
+  if (missing.length) req.history.push({ at: Date.now(), text: `Restored from held intake text only: ${missing.join('; ')} — ask the sender to send them again if needed` });
+  req.status = 'new';
+  return insertRequest(req, { announceIt: false });
+}
+const intakeById = (id) => {
+  const rec = intakeRecovery.find((r) => r.id === id);
+  if (!rec) throw new Error('Held message not found (it may already have been restored or dismissed)');
+  return rec;
+};
+const dropIntake = (rec) => { intakeRecovery = intakeRecovery.filter((r) => r !== rec); saveIntakeRecovery(); };
 
 function announce(req) {
   activity(`Request from ${req.from.name} (${req.channel}): ${req.analysis.summary}`);
@@ -500,15 +731,32 @@ const slimRow = ({ found, ...row }) => row;
 const itemTitle = (row) => rowLine(row).split('\n')[0].replace(/^•\s*/, '').replace(/^\((.+?)\)/, '$1');
 const rootName = (p) => String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || String(p || '');
 const isDone = (i) => i.status === 'done';
-// The disk a path is on: "E:\\", or the volume's name on a Mac ("/Volumes/Nasshare02/…" -> "Nasshare02").
-const volumeOf = (p) => { const m = /^\/Volumes\/([^/]+)/.exec(String(p)); return m ? m[1] : path.parse(String(p)).root || String(p); };
+// The disk a path is on, by its volume label when the drive list knows it
+// ("HD 2026 (E:\\)"), else "E:\\", or the volume's name on a Mac
+// ("/Volumes/Nasshare02/…" -> "Nasshare02"). The label is what you physically
+// look for, so it leads wherever a location is shown.
+function driveForPath(p) {
+  const v = String(p || '');
+  let best = null;
+  for (const d of drives.drives.values()) {
+    const root = String(d.root || '');
+    if (root && v.toLowerCase().startsWith(root.toLowerCase()) && (!best || root.length > String(best.root).length)) best = d;
+  }
+  return best;
+}
+const volumeOf = (p) => {
+  const d = driveForPath(p);
+  if (d?.label) return d.tape ? `Tape ${d.label}` : `${d.label} (${String(d.root).replace(/[\\/]+$/, '')})`;
+  const m = /^\/Volumes\/([^/]+)/.exec(String(p));
+  return m ? m[1] : path.parse(String(p)).root || String(p);
+};
 
 // Where an item's data is now: a folder on a connected drive, or why it cannot be copied yet.
 function sourceFor(row) {
   const backups = (row.locations || []).map((l) => `${l.label.replace(/\s*backup$/i, '')}: ${l.value}`).join(' · ');
   const f = drives.find(row)[0];
   if (f?.offline) return { sources: [], where: `Tape ${f.tape}`, note: `Load tape ${f.tape}, then Copy again`, backups };
-  if (f) return { sources: [f.session || f.path], where: f.tape ? `Tape ${f.tape}` : rootName(f.root), note: f.exact ? '' : 'Date on disk differs: check it', backups };
+  if (f) return { sources: [f.session || f.path], where: f.tape ? `Tape ${f.tape}` : (f.label ? `${f.label} (${String(f.root).replace(/[\\/]+$/, '')})` : volumeOf(f.path)), label: f.label || '', root: f.root || '', note: f.exact ? '' : 'Date on disk differs: check it', backups };
   if (row.path && fs.existsSync(row.path)) return { sources: [row.path], where: volumeOf(row.path), note: '', backups };
   return { sources: [], where: '', note: 'Not on a connected drive', backups };
 }
@@ -559,7 +807,7 @@ async function findOnDrives(req, ids, where = 'disks') {
     const place = where === 'disks' ? 'the hard drives' : where === 'all' ? 'the connected drives' : volumeOf(where);
     let n = 0;
     for (const i of look) {
-      const found = (hits[i.id] || []).map((h) => ({ ...h, where: volumeOf(h.path) }));
+      const found = (hits[i.id] || []).map((h) => ({ ...h, label: h.label || driveForPath(h.path)?.label || '', where: volumeOf(h.path) }));
       i.hits = found;
       i.searchedAt = Date.now();
       i.searchedIn = place;
@@ -663,8 +911,13 @@ async function checklistProgress(req) {
 const api = {
   state: () => ({
     settings: { ...settings }, queue: queue.snapshot(), requests, activity: log,
-    catalog: catalog.stats(), status: channelStatus(), templates: { ...TEMPLATES, ...settings.notify.templates },
+    catalog: catalogStats(), status: channelStatus(), templates: { ...TEMPLATES, ...settings.notify.templates },
     sends: notifier.pendingSends(),
+    stateRecovery: stateRecoveries,
+    intakeRecovery,
+    gmailDeadLetters: gmailState.deadLetters,
+    sync: sync && settings.sync.enabled ? sync.info() : null,
+    queueRecovery: queue.stateRecovery || null,
     version: app.getVersion(),
   }),
   setSettings: (patch) => {
@@ -840,15 +1093,44 @@ const api = {
   markSendFailed: (id) => notifier.markFailed(id),
   retrySend: (id, opts = {}) => notifier.retrySend(id, { force: !!opts.force }),
   cancelSend: (id) => notifier.cancelSend(id),
+  preflightJob: (o) => (typeof o === 'string' ? queue.preflightJob(o) : queue.preflight(o || {})),
   previewJobMessage: (o) => notifier.messageForJob({ name: o.name || 'your data', status: 'done', count: '…', done: '…', failed: 0, bytesTotal: 0, dest: o.dest, message: o.message }, o.recipient || { name: '' }),
   reveal: (p) => shell.showItemInFolder(p),
   openPath: (p) => shell.openPath(p),
   exists: (p) => fs.existsSync(p),
 
+  // Catalogue import: preview -> commit (or discard), with rollback to the
+  // previous catalogue. Every path that changes the live catalogue persists
+  // it + its rollback copy, tells the phones, and re-matches open requests.
+  previewCatalogImport: (files) => ({ ...catalog.previewImport(files), rollbackAvailable: !!catalog.rollbackInfo() }),
+  commitCatalogImport: (id, roleOverrides) => {
+    const stats = catalog.commitPreview(id, roleOverrides);
+    persistCatalog();
+    activity(`Catalogue imported: ${stats.rows} rows from ${catalog.files.map((f) => path.basename(f)).join(', ')}`);
+    remote?.broadcast('catalog', { version: catalog.importedAt });
+    for (const r of openRequests()) rematch(r);
+    saveRequests();
+    return catalogStats();
+  },
+  discardCatalogPreview: (id) => catalog.discardPreview(id),
+  rollbackCatalog: () => {
+    const stats = catalog.rollback();
+    persistCatalog();
+    activity(`Catalogue rolled back: ${stats.rows} rows from ${catalog.files.map((f) => path.basename(f)).join(', ') || 'the previous import'}`);
+    remote?.broadcast('catalog', { version: catalog.importedAt });
+    for (const r of openRequests()) rematch(r);
+    saveRequests();
+    return catalogStats();
+  },
+  catalogRollbackInfo: () => {
+    const info = catalog.rollbackInfo();
+    return info ? { ...info, available: true } : null;
+  },
+  rollbackCatalogImport: () => api.rollbackCatalog(),
   importCatalog: (files) => {
-    const stats = catalog.load(files);
-    writeJSON('catalog.json', catalog);
-    settings.catalog.files = files; saveSettings();
+    catalog.load(files);
+    persistCatalog();
+    const stats = catalogStats();
     activity(`Catalogue imported: ${stats.rows} rows from ${files.map((f) => path.basename(f)).join(', ')}`);
     remote?.broadcast('catalog', { version: catalog.importedAt }); // phones fetch the new copy
     for (const r of openRequests()) rematch(r);
@@ -939,6 +1221,43 @@ const api = {
     return hit.length;
   },
   deleteRequest: (id) => { requests = requests.filter((r) => r.id !== id); saveRequests(); },
+  // Held intake (suppressed/grouped/discarded messages): see recordIntake.
+  listIntakeRecovery: () => intakeRecovery,
+  restoreIntake: async (id) => {
+    const rec = intakeById(id);
+    const req = await requestFromIntake(rec, `Restored from held intake (${rec.reason})`);
+    dropIntake(rec);
+    activity(`Restored a held message from ${rec.from.name || 'unknown sender'} as a request`);
+    return req;
+  },
+  splitIntake: async (id) => {
+    const rec = intakeById(id);
+    const related = rec.relatedRequestId ? requests.find((r) => r.id === rec.relatedRequestId) : null;
+    const req = await requestFromIntake(rec, `Split out of the grouped request${related ? ` from ${related.from.name}` : ''}`);
+    // Take the follow-up back out of the request it was grouped into.
+    if (related && rec.text && related.text.includes('\n' + rec.text)) {
+      related.text = related.text.replace('\n' + rec.text, '');
+      related.history.push({ at: Date.now(), text: 'A grouped follow-up was split out as its own request' });
+      await analyseRequest(related);
+      saveRequests();
+    }
+    dropIntake(rec);
+    activity(`Split a grouped follow-up from ${rec.from.name || 'unknown sender'} into its own request`);
+    return req;
+  },
+  mergeIntake: async (id, requestId) => {
+    const rec = intakeById(id);
+    const target = requests.find((r) => r.id === (requestId || rec.relatedRequestId));
+    if (!target) throw new Error('Choose which request to merge this message into');
+    if (!target.text.includes(rec.text)) target.text += '\n' + rec.text;
+    target.lastAt = Date.now();
+    target.history.push({ at: Date.now(), text: `Held message merged in (${rec.reason})` });
+    await analyseRequest(target);
+    dropIntake(rec);
+    saveRequests();
+    return target;
+  },
+  dismissIntake: (id) => { dropIntake(intakeById(id)); return true; },
   recipientFor: (id) => recipientFor(requests.find((r) => r.id === id)),
   locatedMessage: (id, rows) => {
     const r = requests.find((x) => x.id === id);
@@ -1145,7 +1464,28 @@ const api = {
 
   // Phone remote (electron/remote.js). The phone itself may only call the
   // methods listed in remote.js PHONE_CALLS.
-  syncInfo: () => ({ ...sync.info(), suggested: findGoogleDrive(), hostname: os.hostname() }),
+  syncInfo: () => ({ ...sync.info(), enabled: !!settings.sync.enabled, suggested: findGoogleDrive(), hostname: os.hostname() }),
+  resolveSyncAmbiguity: (eventId, requestId) => {
+    if (!sync.resolveAmbiguous(eventId, requestId)) throw new Error('That sync update is no longer waiting, or the request was not found');
+    activity('Sync update matched to a request by hand');
+    push('status', channelStatus());
+    return sync.info();
+  },
+  syncBackfill: async () => {
+    if (!settings.sync.enabled) throw new Error('Switch sync on first');
+    const out = await sync.initialBackfill();
+    activity(`Sync backfill: published ${out.published} request status(es), applied ${out.changed} update(s) from other computers`);
+    push('status', channelStatus());
+    if (sync.lastError) throw new Error(sync.lastError);
+    return { ...out, info: sync.info() };
+  },
+  publishSyncSnapshot: () => {
+    if (!settings.sync.enabled) throw new Error('Switch sync on first');
+    const published = sync.publishSnapshot();
+    activity(published ? `Published ${published} request status(es) for other computers` : 'Sync snapshot: nothing new to publish');
+    push('status', channelStatus());
+    return { published, info: sync.info() };
+  },
   syncNow: async () => { const n = await sync.poll(); push('status', channelStatus()); if (sync.lastError) throw new Error(sync.lastError); return n; },
   remoteInfo: () => remote.info(),
   startPairing: async () => { const p = remote.startPairing(); return { ...p, qr: await QRCode.toDataURL(p.url, { margin: 1, width: 240 }) }; },
@@ -1159,9 +1499,19 @@ const api = {
     if (dup) { dup.phoneSeen = true; return { id: dup.id, duplicate: true }; }
     // files: a spreadsheet the phone could not read itself (.xls, .ods), read here.
     const files = (Array.isArray(msg.files) ? msg.files : []).filter((f) => f && typeof f.name === 'string' && typeof f.data === 'string').slice(0, 5);
-    const req = await incoming({ channel: msg.channel === 'email' ? 'email' : 'whatsapp', externalId: `phone:${msg.externalId}`, from: { name: msg.from?.name || chat, chat, address: msg.from?.address, phone: true }, subject: msg.subject || '', text, files, receivedAt: msg.receivedAt || Date.now(), forced: !!msg.scanned });
-    const r = req || (text ? requests.find((x) => x.channel === msg.channel && (x.from.chat || x.from.name) === chat && x.text.includes(text)) : null);
-    return { id: r?.id || null, status: r?.status || 'ignored' };
+    let suppressed = null;
+    const req = await incoming({ channel: msg.channel === 'email' ? 'email' : 'whatsapp', externalId: `phone:${msg.externalId}`, from: { name: msg.from?.name || chat, chat, address: msg.from?.address, phone: true }, subject: msg.subject || '', text, files, receivedAt: msg.receivedAt || Date.now(), forced: !!msg.scanned },
+      { onSuppressed: (info) => { suppressed = info; } });
+    if (req) return { id: req.id, status: req.status, accepted: true, ...(suppressed?.reason === 'grouped-follow-up' ? { grouped: true } : {}) };
+    // Suppressed here (duplicate, ignored sender, small talk): the message is
+    // held in intake recovery, so acknowledge definitively — the phone must
+    // not keep retrying a message the PC has taken responsibility for.
+    if (suppressed) {
+      return { id: suppressed.relatedRequestId || null, status: 'ignored', ignored: true,
+        duplicate: suppressed.reason === 'duplicate-suppressed', reason: suppressed.reason, intakeId: suppressed.intakeId };
+    }
+    const r = text ? requests.find((x) => x.channel === msg.channel && (x.from.chat || x.from.name) === chat && x.text.includes(text)) : null;
+    return { id: r?.id || null, status: r?.status || 'ignored', ...(r ? { duplicate: true } : { ignored: true }) };
   },
 
   installSendTo: () => installSendTo(),
@@ -1184,10 +1534,29 @@ sync = new RequestSync({
   store: { load: () => readJSON('sync-state.json', {}), save: (s) => writeJSON('sync-state.json', s) },
   log: activity,
 });
+let syncWasEnabled = false;
 function applySync() {
   const b = settings.sync.enabled ? syncBackends[settings.sync.mode] : null;
-  if (b) { sync.start(60000); if (b.ready()) activity(`Sharing request status through ${b.where()}`); }
-  else sync.stop();
+  if (b) {
+    const firstEnable = !syncWasEnabled;
+    syncWasEnabled = true;
+    if (b.ready()) {
+      activity(`Sharing request status through ${b.where()}`);
+      if (firstEnable) {
+        // Safe automatic backfill: publish handled statuses (deterministic
+        // ids, snapshots never undo a handled status elsewhere), then poll
+        // with the wider backfill window.
+        const published = sync.publishSnapshot();
+        activity(published
+          ? `Sync backfill: published ${published} earlier request status(es) so other computers can catch up`
+          : 'Sync backfill: no earlier handled requests to publish');
+        sync.poll({ backfill: true }).then(() => push('status', channelStatus())).catch(() => {});
+      }
+    } else if (firstEnable) {
+      activity('Sync is on but not ready yet: backfill will publish earlier request statuses once it can connect (or use Sync backfill in Settings)');
+    }
+    sync.start(60000);
+  } else { syncWasEnabled = false; sync.stop(); }
   push('status', channelStatus());
 }
 
@@ -1216,8 +1585,19 @@ function rememberContact(c) {
   saveSettings();
 }
 
-ipcMain.handle('call', async (_e, method, ...args) => {
-  if (!Object.hasOwn(api, method)) throw new Error(`Unknown call ${method}`);
+// Renderer method allowlist, mirrored in preload.js (sandboxed preload cannot
+// require this file; tests pin the two lists together).
+const { RENDERER_METHODS } = require('./methods');
+ipcMain.handle('call', async (event, method, ...args) => {
+  // Only the app window's own frame may call: a navigated-away or embedded
+  // frame gets nothing, whatever it asks for.
+  const expected = win && !win.isDestroyed() ? win.webContents.getURL() : '';
+  if (!win || win.isDestroyed() || event.sender !== win.webContents
+    || !expected || event.senderFrame?.url !== expected) {
+    logf.warn(`Refused IPC call ${String(method).slice(0, 80)} from an unexpected frame`);
+    throw new Error('Refused: not the app window');
+  }
+  if (!RENDERER_METHODS.has(method) || !Object.hasOwn(api, method)) throw new Error(`Unknown call ${method}`);
   try { return await api[method](...args); }
   catch (e) { logf.warn(`${method} failed: ${e.message}`, e.stack); throw e; }
 });
@@ -1283,6 +1663,12 @@ app.whenReady().then(() => {
   ]));
   tray.on('click', showWin);
   updateTray();
+  announceRecoveries();
+  if (queue.stateRecovery) {
+    activity(queue.stateRecovery.recoveredFrom
+      ? 'Recovered the copy queue from its backup after queue.json was damaged'
+      : '⚠ queue.json was damaged and could not be recovered: the queue was restarted empty (damaged copy kept beside it)');
+  }
   if (settings.whatsapp.enabled) whatsapp.start();
   if (settings.email.watch) gmail.start();
   if (settings.remote.enabled) applyRemote();
@@ -1311,5 +1697,21 @@ app.whenReady().then(() => {
   if (process.env.AVC_SMOKE) require('./smoke')({ win, api, queue, out: process.env.AVC_SMOKE });
 });
 
-app.on('before-quit', () => { app.isQuitting = true; whatsapp.quitting = true; ocr.close(); });
+app.on('before-quit', () => {
+  app.isQuitting = true;
+  whatsapp.quitting = true;
+  // Flush everything durable before going: the copy queue's debounced save
+  // and every state file main owns, so a quit mid-debounce loses nothing.
+  try { queue.flush(); } catch (e) { logf.error('Queue flush on quit failed', e); }
+  const flushes = [
+    () => saveSettings(),
+    () => writeJSON('requests.json', requests),
+    () => writeJSON('activity.json', log),
+    () => writeJSON('intake-recovery.json', intakeRecovery),
+    () => writeJSON('gmail-state.json', gmailState),
+    () => { if (catalog.sheets.length) persistCatalog(); },
+  ];
+  for (const f of flushes) { try { f(); } catch (e) { logf.error('State flush on quit failed', e); } }
+  ocr.close();
+});
 app.on('window-all-closed', () => {});

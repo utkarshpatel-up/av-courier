@@ -298,7 +298,11 @@ class DriveIndex {
   // offline = remembered from a tape that is not in the drive now.
   find(row) {
     if (!row) return [];
-    const where = (x) => ({ path: x.path, root: x.root, isFile: x.isFile, tape: x.tape || this._tapeOf(x.root), offline: !!x.offline });
+    const where = (x) => {
+      const label = this.drives.get(x.root)?.label || x.tape || '';
+      return { path: x.path, root: x.root, isFile: x.isFile, tape: x.tape || this._tapeOf(x.root), offline: !!x.offline,
+        label, volumeLabel: label };
+    };
     if (row.kind === 'episode') {
       const n = String(+row.episodeNo);
       const keys = [...new Set([seriesKey(row.series), seriesKey(row.series).replace(/^dd/, '')])].filter(Boolean);
@@ -344,7 +348,14 @@ class DriveIndex {
   }
 
   // Name search, one at a time like the scans. opts.where: see diskRoots.
-  searchNames(wants, opts = {}) { return this._queue(() => searchNames(this.diskRoots(opts.where), wants, opts)); }
+  // Hits carry their volume label so the UI can name the physical drive.
+  async searchNames(wants, opts = {}) {
+    const out = await this._queue(() => searchNames(this.diskRoots(opts.where), wants, opts));
+    for (const list of Object.values(out.hits)) {
+      for (const h of list) h.label = h.volumeLabel = this.drives.get(h.root)?.label || '';
+    }
+    return out;
+  }
 
   // Drives plugged in since the last look are listed (and hard drives scanned); nothing else is read again.
   refresh() { return this._queue(() => this._refreshList()); }
