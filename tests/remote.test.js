@@ -143,29 +143,39 @@ test('phone channel: WhatsApp Web failing or unlinked hands the message to the p
   const n = new Notifier({ getTemplates: () => ({}), sendEmail: async () => {}, whatsapp: wa, phone: r, log: (s) => logs.push(s) });
   const to = { channel: 'whatsapp', name: 'Ravi Patel', chat: 'Ravi Patel' };
 
-  await assert.rejects(n.send(to, 'hello'), /chat not found/, 'no phone connected: the PC error stands');
+  const noPhone = await n.send(to, 'hello');
+  assert.equal(noPhone.status, 'failed', 'no phone connected: the PC error stands');
+  assert.match(noPhone.error, /chat not found/);
 
   const phone = await fakePhone(base, token);
   t.after(() => phone.close());
   await waitFor(() => r.available());
-  assert.equal(await n.send(to, 'Your data is ready'), 'phone-reply');
+  const viaPhone = await n.send(to, 'Your data is ready');
+  assert.equal(viaPhone.status, 'sent');
+  assert.equal(viaPhone.route, 'phone-reply');
   assert.deepEqual(wa.sent, ['Ravi Patel', 'Ravi Patel'], 'tried WhatsApp Web first');
   assert.equal(phone.got.at(-1).text, 'Your data is ready');
   assert.equal(phone.got.at(-1).to.chat, 'Ravi Patel');
-  assert.match(logs.at(-1), /through the phone \(phone-reply\) — WhatsApp Web failed: chat not found/);
+  assert.match(logs.at(-1), /Sent to Ravi Patel on whatsapp \(phone-reply\)/);
 
   // Not linked on the PC: straight to the phone.
   wa.status = 'qr';
   const results = await n.jobFinished({ name: 'Garba 17 Oct', status: 'done', count: 3, done: 3, failed: 0, bytesTotal: 1e9, dest: 'E:\\Out', notify: [to] });
-  assert.deepEqual(results, [{ to: 'Ravi Patel', ok: true, route: 'phone-reply' }]);
+  assert.equal(results[0].to, 'Ravi Patel');
+  assert.equal(results[0].ok, true);
+  assert.equal(results[0].status, 'sent');
+  assert.equal(results[0].route, 'phone-reply');
+  assert.ok(results[0].sendId);
   assert.equal(wa.sent.length, 2, 'WhatsApp Web was not tried');
-  assert.match(logs.at(-1), /WhatsApp Web on the PC is qr/);
+  assert.match(logs.at(-1), /Sent to Ravi Patel on whatsapp \(phone-reply\)/);
   assert.match(phone.got.at(-1).text, /Garba 17 Oct: 3 files/);
 
   // Working WhatsApp Web stays the first route.
   wa.status = 'ready';
   wa.send = async (chat) => { wa.sent.push(chat); return true; };
-  assert.equal(await n.send(to, 'x'), 'whatsapp-web');
+  const viaWeb = await n.send(to, 'x');
+  assert.equal(viaWeb.status, 'sent');
+  assert.equal(viaWeb.route, 'whatsapp-web');
   assert.equal(phone.got.length, 2);
 });
 
@@ -181,14 +191,24 @@ test('phone channel: a phone that cannot send is reported as a failure', async (
   assert.match(results[0].error, /No reply action/);
 });
 
-test('phone channel: unconfirmed messages time out and leave the outbox', async (t) => {
+test('phone channel: unconfirmed messages time out as ambiguous and stay in the outbox', async (t) => {
   const { r, base, token } = await pairedPhone({ sendTimeoutMs: 150 });
   t.after(() => r.stop());
   const silent = await new Promise((res) => { const q = http.get(`${base}/api/events`, { headers: { Authorization: `Bearer ${token}` } }, () => res(q)); });
   t.after(() => silent.destroy());
   await waitFor(() => r.available());
-  await assert.rejects(r.sendViaPhone({ channel: 'whatsapp', name: 'A', chat: 'A' }, 'hi'), /did not confirm/);
-  assert.equal(r.outbox.size, 0);
+  await assert.rejects(r.sendViaPhone({ channel: 'whatsapp', name: 'A', chat: 'A' }, 'hi', '', { id: 'send-1' }),
+    (e) => /did not confirm/.test(e.message) && e.ambiguous === true && e.safeToFallback === false);
+  // The record is kept, marked ambiguous: it may have been sent, so it is
+  // never handed to another phone and a late ack can still resolve it.
+  assert.equal(r.outbox.get('send-1').status, 'ambiguous');
+  const late = r._sent({ id: 'send-1', ok: true, route: 'phone-reply' }, r._devices[0]);
+  assert.deepEqual(late, { ok: true, status: 'sent' });
+  assert.equal(r.outbox.get('send-1').status, 'sent');
+  // A duplicate ack is idempotent; a conflicting one does not rewrite it.
+  assert.equal(r._sent({ id: 'send-1', ok: true, route: 'phone-reply' }, r._devices[0]).duplicate, true);
+  assert.equal(r._sent({ id: 'send-1', ok: false, error: 'no' }, r._devices[0]).ok, false);
+  assert.equal(r.outbox.get('send-1').status, 'sent');
 });
 
 test('the phone may mark requests as not a request, but not delete them or touch settings', () => {
@@ -225,7 +245,12 @@ test('WhatsApp replies carry the message they answer', async () => {
   const wa = { status: 'ready', send: async (chat, text, opts) => { calls.push({ chat, text, opts }); return { quoted: 'reply' }; } };
   const logs = [];
   const n = new Notifier({ getTemplates: () => ({}), whatsapp: wa, log: (s) => logs.push(s) });
-  assert.equal(await n.send({ channel: 'whatsapp', name: 'Ravi', chat: 'Ravi', quote: 'Bhai folder 3046 no data joie che' }, 'Hi Ravi'), 'whatsapp-web');
-  assert.deepEqual(calls[0], { chat: 'Ravi', text: 'Hi Ravi', opts: { quote: 'Bhai folder 3046 no data joie che' } });
-  assert.match(logs.at(-1), /as a reply to their message/);
+  const quoted = await n.send({ channel: 'whatsapp', name: 'Ravi', chat: 'Ravi', quote: 'Bhai folder 3046 no data joie che' }, 'Hi Ravi');
+  assert.equal(quoted.status, 'sent');
+  assert.equal(quoted.route, 'whatsapp-web');
+  assert.equal(calls[0].chat, 'Ravi');
+  assert.equal(calls[0].text, 'Hi Ravi');
+  assert.equal(calls[0].opts.quote, 'Bhai folder 3046 no data joie che');
+  assert.ok(calls[0].opts.sendId, 'the outbox id travels with the send');
+  assert.match(logs.at(-1), /Sent to Ravi on whatsapp \(whatsapp-web\)/);
 });

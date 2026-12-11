@@ -5,7 +5,9 @@
 // with real keystrokes, so it is sent exactly as if you had typed it.
 // WhatsApp changes its page from time to time; the selectors live here only.
 const { withQuote, quoteLine } = require('./notifier');
-const { BrowserWindow, session } = require('electron');
+// Tolerated outside Electron so the pure helpers below stay unit-testable.
+let BrowserWindow, session;
+try { ({ BrowserWindow, session } = require('electron')); } catch { /* tests */ }
 
 const URL = 'https://web.whatsapp.com/';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
@@ -117,7 +119,61 @@ const CLEAR_SEARCH = `(() => {
   const box = document.querySelector('#side div[contenteditable="true"], #side input[type="text"], div[contenteditable="true"][data-tab="3"]');
   if (!box) return false; box.focus(); document.execCommand('selectAll'); document.execCommand('delete'); box.blur(); return true;
 })()`;
-const norm = (s) => String(s || '').replace(/[​-‏‪-‮⁦-⁩﻿]/g, '').trim().toLowerCase();
+const norm = (s) => String(s || '').replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+const normChat = norm;
+// A chat named by phone number, however it is spaced/punctuated.
+const phoneDigits = (s) => {
+  const t = String(s || '').trim();
+  if (!/^\+?[\d\s()-]+$/.test(t)) return '';
+  const d = t.replace(/\D/g, '').replace(/^00/, '');
+  return d.length >= 7 ? d : '';
+};
+function sameChat(a, b) {
+  if (normChat(a) && normChat(a) === normChat(b)) return true;
+  const da = phoneDigits(a), db = phoneDigits(b);
+  if (!da || !db) return false;
+  if (da === db) return true;
+  // +91 98765 43210 vs 9876543210: same number with/without country code.
+  const [short, long] = da.length < db.length ? [da, db] : [db, da];
+  return short.length >= 10 && long.length <= 15 && long.endsWith(short);
+}
+// The one search result that is this chat, or why not. Never guesses between
+// two chats that differ only by case/spacing/number format.
+function pickChatTitle(titles, chat) {
+  const distinct = [...new Set((titles || []).filter(Boolean))];
+  const exact = distinct.filter((t) => t === chat);
+  if (exact.length === 1) return { title: exact[0], ambiguous: [] };
+  const matches = distinct.filter((t) => sameChat(t, chat));
+  if (matches.length === 1) return { title: matches[0], ambiguous: [] };
+  if (matches.length > 1) return { title: null, ambiguous: matches };
+  return { title: null, ambiguous: [] };
+}
+// A distinctive piece of our message to look for among outgoing messages.
+function messageSnippet(text) {
+  const lines = String(text || '').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('> '));
+  const line = lines.sort((a, b) => b.length - a.length)[0] || '';
+  return norm(line).slice(0, 60);
+}
+// Confirmed only by a NEW outgoing message (past the baseline count taken
+// before typing) in the same chat. An old identical message proves nothing.
+function isConfirmed({ baseline = 0, outs = [], composer = '', text = '', header = '', chat = '' } = {}) {
+  if (chat && header && !sameChat(header, chat)) return false;
+  const fresh = outs.length >= baseline ? outs.slice(baseline) : outs;
+  if (!fresh.length) return false;
+  const snip = messageSnippet(text);
+  if (snip && fresh.some((o) => norm(o).includes(snip.slice(0, 40)))) return true;
+  // Quoted replies and link previews can reword the bubble; a new outgoing
+  // bubble plus an empty composer right after Enter is still our send.
+  return !norm(composer);
+}
+// Errors carry whether the message definitely did not go out. The notifier
+// only falls back to the phone when safeToFallback is true.
+function waError(message, { outcome = 'failed', safeToFallback = true, retryLater = false, code = '' } = {}) {
+  const e = new Error(message);
+  e.outcome = outcome; e.safeToFallback = safeToFallback; e.retryLater = retryLater; e.code = code;
+  if (outcome === 'ambiguous') e.ambiguous = true;
+  return e;
+}
 
 // The last N messages of the open chat, with images as data URLs.
 const OPEN_CHAT = (n) => `(async () => {
@@ -232,7 +288,7 @@ class WhatsApp {
   async _js(code) { return this.win.webContents.executeJavaScript(code, true); }
 
   async _tick() {
-    if (!this.win || this.win.isDestroyed()) return;
+    if (!this.win || this.win.isDestroyed() || this._busy) return;
     try {
       const s = await this._js(STATE);
       this._setStatus(s);
@@ -283,7 +339,7 @@ class WhatsApp {
   }
 
   // Is there a chat with exactly this name? Typed into the search box and cleared again:
-  // no chat is opened and nothing is sent. Resolves { found, similar: [names] },
+  // no chat is opened and nothing is sent. Resolves { found, matchedTitle, ambiguous, similar },
   // or { found: null, why } when WhatsApp Web is not linked on this PC.
   checkChat(chat) {
     const run = this.sending.then(() => this._checkChat(String(chat || '').trim()));
@@ -291,23 +347,45 @@ class WhatsApp {
     return run;
   }
 
+  async _searchTitles(term) {
+    const focused = await this._js(`(() => {
+      const box = document.querySelector('#side div[contenteditable="true"], #side input[type="text"], div[contenteditable="true"][data-tab="3"]');
+      if (!box) return false; box.focus(); document.execCommand('selectAll'); document.execCommand('delete'); return true;
+    })()`);
+    if (!focused) throw waError('WhatsApp search box not found', { retryLater: true, code: 'no-search-box' });
+    await this.win.webContents.insertText(term);
+    let titles = [], stable = 0, lastKey = '';
+    for (let i = 0; i < 30; i++) {
+      await sleep(300);
+      titles = await this._js(SEARCHED).catch(() => titles);
+      if (pickChatTitle(titles, term).title || pickChatTitle(titles, term).ambiguous.length) break;
+      const key = titles.join('\u0000');
+      stable = key === lastKey ? stable + 1 : 0;
+      lastKey = key;
+      if (i >= 5 && stable >= 4) break; // results settled, no match
+    }
+    return titles;
+  }
+
   async _checkChat(chat) {
     if (!chat) return { found: false, similar: [] };
     if (this.status !== 'ready') return { found: null, similar: [], why: this.status === 'qr' ? 'WhatsApp Web needs to be linked: scan the QR code' : 'WhatsApp Web is not open on this PC' };
-    const box = await this._js(CLEAR_SEARCH.replace('box.blur(); ', ''));
-    if (!box) return { found: null, similar: [], why: 'WhatsApp search box not found' };
-    await this.win.webContents.insertText(chat);
-    let titles = [];
-    for (let i = 0; i < 12; i++) {
-      await sleep(300);
-      titles = await this._js(SEARCHED);
-      if (titles.some((t) => t === chat)) break;
+    this._busy = true;
+    try {
+      const terms = [chat, phoneDigits(chat)].filter((t, i, a) => t && a.indexOf(t) === i);
+      let titles = [];
+      for (const term of terms) {
+        titles = await this._searchTitles(term);
+        const pick = pickChatTitle(titles, chat);
+        if (pick.title) return { found: true, matchedTitle: pick.title, similar: [] };
+        if (pick.ambiguous.length) return { found: false, ambiguous: pick.ambiguous, similar: pick.ambiguous };
+      }
+      const similar = titles.filter((t) => norm(t).includes(norm(chat)) || norm(chat).includes(norm(t))).slice(0, 6);
+      return { found: false, similar };
+    } finally {
+      this._busy = false;
+      await this._js(CLEAR_SEARCH).catch(() => {});
     }
-    await this._js(CLEAR_SEARCH);
-    const found = titles.includes(chat);
-    // A different case or spacing is the same chat to a person, not to the search: offer it.
-    const similar = titles.filter((t) => t !== chat && (norm(t).includes(norm(chat)) || norm(chat).includes(norm(t)))).slice(0, 6);
-    return { found, similar };
   }
 
   // opts.quote: the message being answered. Sent as a WhatsApp reply to it when possible,
@@ -326,73 +404,195 @@ class WhatsApp {
     await sleep(80);
   }
 
-  async _send(chat, text, opts = {}) {
-    this.start();
-    for (let i = 0; i < 40 && this.status !== 'ready'; i++) { await sleep(1000); await this._tick(); }
-    if (this.status !== 'ready') throw new Error(this.status === 'qr' ? 'WhatsApp needs to be linked: scan the QR code' : 'WhatsApp Web did not load');
-    const wc = this.win.webContents;
-    const q = JSON.stringify(chat);
+  // Page script with a deadline. A hung page must not hang the send queue;
+  // whether a timeout is safe depends on how far the send had got.
+  async _jsT(code, ms, phase) {
+    let timer;
+    try {
+      return await Promise.race([
+        this._js(code),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('WhatsApp Web did not answer')), ms); }),
+      ]);
+    } catch (e) {
+      if (/did not answer/.test(e.message)) {
+        const entered = phase === 'entered' || phase === 'typing';
+        throw waError(entered
+          ? 'Message typed but not confirmed as sent: check the WhatsApp window before trying again'
+          : 'WhatsApp Web did not answer before the message was typed',
+        entered ? { outcome: 'ambiguous', safeToFallback: false, code: 'timeout-after-typing' }
+          : { retryLater: true, code: 'page-timeout' });
+      }
+      throw e;
+    } finally { clearTimeout(timer); }
+  }
 
-    // Search box -> type the chat name -> click the exact match.
-    const focused = await this._js(`(() => {
-      const box = document.querySelector('#side div[contenteditable="true"], #side input[type="text"], div[contenteditable="true"][data-tab="3"]');
-      if (!box) return false; box.focus(); document.execCommand('selectAll'); document.execCommand('delete'); return true;
-    })()`);
-    if (!focused) throw new Error('WhatsApp search box not found');
-    await wc.insertText(chat);
-    let opened = false;
-    for (let i = 0; i < 20 && !opened; i++) {
-      await sleep(300);
-      opened = await this._js(`(() => {
+  async _composerState() {
+    return this._jsT(`(() => {
+      const h = document.querySelector('#main header span[title], #main header [dir="auto"]');
+      const box = document.querySelector('#main footer div[contenteditable="true"]');
+      const outs = [...document.querySelectorAll('#main .message-out')].map((m) => m.innerText || '');
+      return { header: h ? (h.getAttribute('title') || h.textContent || '') : '',
+        composer: box ? (box.innerText || '') : null, outs, outCount: outs.length };
+    })()`, 8000, 'reading');
+  }
+
+  async _clearComposer() {
+    await this._js(`(() => { const b = document.querySelector('#main footer div[contenteditable="true"]');
+      if (!b) return false; b.focus(); document.execCommand('selectAll'); document.execCommand('delete'); return true; })()`).catch(() => {});
+    await sleep(200);
+    const st = await this._composerState().catch(() => null);
+    return !!st && !norm(st.composer);
+  }
+
+  // Open the exact chat (never a similarly-named one) and prove it by the
+  // header. Nothing is typed until the header matches.
+  async _openChat(chat) {
+    const terms = [chat, phoneDigits(chat)].filter((t, i, a) => t && a.indexOf(t) === i);
+    let lastTitles = [];
+    for (const term of terms) {
+      const titles = await this._searchTitles(term);
+      lastTitles = titles;
+      const pick = pickChatTitle(titles, chat);
+      if (pick.ambiguous.length) {
+        await this._js(CLEAR_SEARCH).catch(() => {});
+        throw waError(`More than one WhatsApp chat matches “${chat}” (${pick.ambiguous.join(', ')}): pick the exact chat name first`,
+          { code: 'ambiguous-recipient' });
+      }
+      if (!pick.title) continue;
+      const q = JSON.stringify(pick.title);
+      const clicked = await this._jsT(`(() => {
         const hit = [...document.querySelectorAll('#pane-side span[title]')].find((s) => s.getAttribute('title') === ${q});
         if (!hit) return false;
         const row = hit.closest('[role="listitem"], [role="row"], [tabindex]') || hit;
         for (const t of ['mousedown', 'mouseup', 'click']) row.dispatchEvent(new MouseEvent(t, { bubbles: true }));
         return true;
-      })()`);
+      })()`, 8000, 'opening');
+      if (!clicked) continue;
+      for (let i = 0; i < 24; i++) {
+        await sleep(250);
+        const st = await this._composerState().catch(() => null);
+        if (st && st.composer !== null && sameChat(st.header, pick.title)) {
+          await this._js(CLEAR_SEARCH).catch(() => {}); // unfilter the chat list for sweeps
+          return pick.title;
+        }
+      }
+      // Clicked, but a different chat (or none) opened: nothing typed, safe.
+      await this._js(CLEAR_SEARCH).catch(() => {});
+      throw waError(`Could not open the chat with ${chat}`, { retryLater: true, code: 'open-failed' });
     }
-    if (!opened) throw new Error(`WhatsApp chat not found: ${chat}`);
+    await this._js(CLEAR_SEARCH).catch(() => {});
+    const similar = lastTitles.filter((t) => norm(t).includes(norm(chat))).slice(0, 4);
+    throw waError(`WhatsApp chat not found: ${chat}${similar.length ? ` (similar: ${similar.join(', ')})` : ''}`,
+      { retryLater: true, code: 'chat-not-found' });
+  }
 
-    let ready = false;
-    for (let i = 0; i < 20 && !ready; i++) {
-      await sleep(250);
-      ready = await this._js(`(() => {
-        const h = document.querySelector('#main header span[title], #main header [dir="auto"]');
-        const box = document.querySelector('#main footer div[contenteditable="true"]');
-        if (!box || !h || !(h.getAttribute('title') || h.textContent).includes(${q})) return false;
-        box.focus(); return true;
-      })()`);
-    }
-    if (!ready) throw new Error(`Could not open the chat with ${chat}`);
+  async _send(chat, text, opts = {}) {
+    chat = String(chat || '').replace(/\s+/g, ' ').trim();
+    text = String(text || '');
+    if (!chat) throw waError('WhatsApp recipient is missing', { code: 'no-recipient' });
+    if (!text.trim()) throw waError('Message is empty', { code: 'empty-message' });
+    this._busy = true;
+    try {
+      this.start();
+      for (let i = 0; i < 40 && this.status !== 'ready'; i++) { await sleep(1000); this._busy = false; await this._tick(); this._busy = true; }
+      if (this.status !== 'ready') {
+        throw waError(this.status === 'qr' ? 'WhatsApp needs to be linked: scan the QR code' : 'WhatsApp Web did not load',
+          { retryLater: true, code: 'not-ready' });
+      }
+      const wc = this.win.webContents;
+      const title = await this._openChat(chat);
 
-    let quoted = '';
-    const want = quoteLine(opts.quote);
-    if (want) {
-      quoted = (await this._js(REPLY_TO(want)).catch(() => false)) ? 'reply' : 'text';
-      if (quoted === 'text') text = withQuote(text, want);
-      // Back to the message box (the reply bar, if any, stays above it).
-      await this._js(`(() => { const b = document.querySelector('#main footer div[contenteditable="true"]'); if (b) b.focus(); return !!b; })()`);
-      await sleep(150);
-    }
+      const before = await this._composerState();
+      const baseline = before.outCount;
+      const draft = norm(before.composer);
+      let alreadyTyped = false;
+      if (draft) {
+        if (draft === norm(text) || draft.includes(messageSnippet(text))) alreadyTyped = true;
+        else throw waError(`The WhatsApp chat with ${title} already has an unsent draft: send or clear it in WhatsApp first, so it is not sent with this message`,
+          { code: 'existing-draft' });
+      }
 
-    const lines = String(text).split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i]) await wc.insertText(lines[i]);
-      if (i < lines.length - 1) await this._key('Enter', ['shift']);
+      let quoted = '';
+      const want = quoteLine(opts.quote);
+      if (want && !alreadyTyped) {
+        quoted = (await this._js(REPLY_TO(want)).catch(() => false)) ? 'reply' : 'text';
+        if (quoted === 'text') text = withQuote(text, want);
+        await this._js(`(() => { const b = document.querySelector('#main footer div[contenteditable="true"]'); if (b) b.focus(); return !!b; })()`).catch(() => {});
+        await sleep(150);
+      }
+
+      if (!alreadyTyped) {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          await this._js(`(() => { const b = document.querySelector('#main footer div[contenteditable="true"]'); if (b) b.focus(); return !!b; })()`).catch(() => {});
+          const lines = text.split('\n');
+          for (let i = 0; i < lines.length; i++) {
+            if (lines[i]) await wc.insertText(lines[i]);
+            if (i < lines.length - 1) await this._key('Enter', ['shift']);
+          }
+          await sleep(250);
+          const st = await this._composerState().catch(() => null);
+          if (st && norm(st.composer).includes(messageSnippet(text).slice(0, 40))) break;
+          if (attempt === 2) {
+            const cleared = await this._clearComposer();
+            throw waError(cleared
+              ? 'The message could not be typed into WhatsApp Web'
+              : 'Message typed but not confirmed as sent: check the WhatsApp window before trying again',
+            cleared ? { retryLater: true, code: 'typing-failed' }
+              : { outcome: 'ambiguous', safeToFallback: false, code: 'typing-unconfirmed' });
+          }
+          await this._clearComposer();
+        }
+      }
+
+      // The chat must still be the right one at the moment Enter is pressed.
+      const preEnter = await this._composerState();
+      if (!sameChat(preEnter.header, title)) {
+        const cleared = await this._clearComposer();
+        throw waError(cleared
+          ? `The WhatsApp chat changed before sending, so nothing was sent to ${title}`
+          : 'Message typed but not confirmed as sent: check the WhatsApp window before trying again',
+        cleared ? { retryLater: true, code: 'chat-changed' }
+          : { outcome: 'ambiguous', safeToFallback: false, code: 'chat-changed-draft' });
+      }
+
+      await this._key('Enter');
+      // Confirm by polling: one check at 1.2s used to miss slow sends, and
+      // the phone fallback then sent a second copy.
+      let clickedSend = false;
+      for (let i = 0; i < 24; i++) {
+        await sleep(i === 0 ? 600 : 350);
+        const st = await this._jsT(`(() => {
+          const main = document.querySelector('#main');
+          const scroller = main && [...main.querySelectorAll('div')].find((d) => d.scrollHeight > d.clientHeight && d.querySelector('.message-out'));
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
+          const h = document.querySelector('#main header span[title], #main header [dir="auto"]');
+          const box = document.querySelector('#main footer div[contenteditable="true"]');
+          const outs = [...document.querySelectorAll('#main .message-out')].map((m) => m.innerText || '');
+          return { header: h ? (h.getAttribute('title') || h.textContent || '') : '',
+            composer: box ? (box.innerText || '') : null, outs };
+        })()`, 8000, 'entered').catch(() => null);
+        if (!st) continue;
+        if (isConfirmed({ baseline, outs: st.outs, composer: st.composer, text, header: st.header, chat: title })) {
+          return { status: 'sent', route: 'whatsapp-web', quoted, chat: title, confirmedBy: 'outgoing-message' };
+        }
+        // Enter did not take (focus lost): one click on the Send button.
+        if (!clickedSend && i >= 6 && norm(st.composer) && sameChat(st.header, title)) {
+          clickedSend = true;
+          await this._js(`(() => {
+            const btn = document.querySelector('#main footer button[aria-label*="send" i], #main footer [data-icon="send"], #main footer [data-testid="send"]');
+            const el = btn && (btn.closest('button, [role="button"]') || btn);
+            if (!el) return false;
+            for (const t of ['mousedown', 'mouseup', 'click']) el.dispatchEvent(new MouseEvent(t, { bubbles: true }));
+            return true;
+          })()`).catch(() => {});
+        }
+      }
+      throw waError('Message typed but not confirmed as sent: check the WhatsApp window before trying again',
+        { outcome: 'ambiguous', safeToFallback: false, code: 'unconfirmed' });
+    } finally {
+      this._busy = false;
     }
-    await sleep(200);
-    await this._key('Enter');
-    await sleep(1200);
-    // Their quoted words show without the "> ": check our own first line.
-    const last = JSON.stringify(lines.find((l) => l && !l.startsWith('> '))?.slice(0, 30) || '');
-    const sent = await this._js(`(() => {
-      const outs = document.querySelectorAll('#main .message-out');
-      const m = outs[outs.length - 1];
-      return !!m && m.innerText.includes(${last});
-    })()`);
-    if (!sent) throw new Error('Message typed but not confirmed as sent: check the WhatsApp window');
-    return { quoted };
   }
 }
 
-module.exports = { WhatsApp };
+module.exports = { WhatsApp, normChat, sameChat, pickChatTitle, messageSnippet, isConfirmed, waError, phoneDigits };

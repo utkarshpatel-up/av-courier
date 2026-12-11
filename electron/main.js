@@ -82,7 +82,7 @@ let win, tray;
 let remote = null; // phone remote, set up below the api
 const push = (ch, data) => {
   if (win && !win.isDestroyed()) win.webContents.send(ch, data);
-  if (['queue', 'requests', 'activity', 'status'].includes(ch)) remote?.broadcast(ch, data);
+  if (['queue', 'requests', 'activity', 'status', 'sends'].includes(ch)) remote?.broadcast(ch, data);
 };
 const toast = (title, body, onClick) => {
   if (!Notification.isSupported()) return;
@@ -95,42 +95,78 @@ const toast = (title, body, onClick) => {
 const queue = new CopyQueue({ statePath: file('queue.json'), settings: () => settings.copy });
 queue.on('update', (s) => { push('queue', s); updateTray(s); });
 queue.on('error', (e) => activity(`Queue error: ${e.message}`));
+// Jobs removed while running vanish without a job-finished event: watch for
+// the disappearance so the linked request/item does not stay "copying".
+const pendingRemovals = new Map(); // jobId -> { requestId, itemId, name }
+queue.on('update', (snap) => {
+  for (const [jobId, info] of [...pendingRemovals]) {
+    if (snap.jobs.some((j) => j.id === jobId)) continue;
+    pendingRemovals.delete(jobId);
+    const req = requests.find((r) => r.id === info.requestId);
+    if (!req) continue;
+    const item = req.checklist?.items.find((i) => i.id === info.itemId);
+    if (item && item.status === 'copying') Object.assign(item, { status: 'waiting', note: 'Copy removed' });
+    if (!['closed', 'dismissed', 'delivered', 'replied'].includes(req.status)) req.status = 'attention';
+    req.history.push({ at: Date.now(), text: `Copy removed: ${info.name}` });
+    saveRequests();
+  }
+});
+
 queue.on('job-finished', async (job) => {
   const ok = job.status === 'done';
+  // The same finish replayed (restart, duplicate event) must not re-tell
+  // anyone or duplicate history: sends are idempotent, and so is this.
+  const live0 = queue.get(job.id);
+  const finishKey = `${job.status}:${job.finishedAt || ''}:${job.done}/${job.count}:${job.failed || 0}:gen${job.notifyGeneration || 0}`;
+  if (live0?.completionHandled === finishKey && job.status !== 'cancelled') return;
+  if (live0) { live0.completionHandled = finishKey; queue._changed(true); }
   activity(`${ok ? 'Finished' : job.status === 'cancelled' ? 'Cancelled' : 'Failed'}: ${job.name} (${job.done}/${job.count} files, ${fmtBytes(job.bytesTotal)})`);
-  writeReport(job);
+  // A report failure (disk full, folder gone) must never block telling the
+  // requester or updating the request.
+  try { writeReport(job); } catch (e) { activity(`Could not write the copy report for ${job.name}: ${e.message}`); logf.error('Report failed', e); }
+  const req = requests.find((r) => r.id === job.requestId);
   if (job.status === 'cancelled') {
-    const r = requests.find((x) => x.id === job.requestId);
-    const it = r?.checklist?.items.find((i) => i.id === job.itemId);
-    if (it) { Object.assign(it, { status: 'waiting', note: 'Copy cancelled' }); await checklistProgress(r); saveRequests(); }
+    const it = req?.checklist?.items.find((i) => i.id === job.itemId);
+    if (req) {
+      if (it) Object.assign(it, { status: 'waiting', note: 'Copy cancelled' });
+      req.history.push({ at: Date.now(), text: `Copy cancelled: ${job.name}` });
+      if (it) await checklistProgress(req);
+      else if (!['closed', 'dismissed', 'delivered', 'replied'].includes(req.status)) req.status = 'attention';
+      saveRequests();
+    }
+    tell('Copy cancelled', job.name, false, () => push('go', 'queue'));
     return;
   }
   const summary = `${job.name}: ${job.done} of ${job.count} files${job.failed ? `, ${job.failed} failed` : ''}`;
   logf.info(`Job ${job.status}`, { id: job.id, name: job.name, dest: job.dest, done: job.done, count: job.count, failed: job.failed, notify: (job.notify || []).map((n) => `${n.channel}:${n.chat || n.address || n.name}`), autoSend: job.autoSend });
-  const req = requests.find((r) => r.id === job.requestId);
   // One item of a request's checklist: tick it, and tell the requester once every item is through.
   const item = req?.checklist?.items.find((i) => i.id === job.itemId);
   if (item) {
     Object.assign(item, ok ? { status: 'done', note: '' } : { status: 'failed', note: `${job.failed || job.count - job.done} of ${job.count} files failed` });
     req.history.push({ at: Date.now(), text: `${ok ? '✓' : '✗'} ${item.title}` });
     await checklistProgress(req);
-    if (!req.checklist.sentAt) tell(ok ? 'Copy finished' : 'Copy finished with errors', summary, ok, () => push('open-request', req.id));
+    if (!req.checklist.sentAt && !req.pendingSendIds?.length) tell(ok ? 'Copy finished' : 'Copy finished with errors', summary, ok, () => push('open-request', req.id));
     return saveRequests();
   }
-  if (req) { req.status = ok ? 'ready' : 'attention'; req.history.push({ at: Date.now(), text: `Copy ${ok ? 'finished' : 'had errors'}: ${job.name}` }); }
-  const live = queue.get(job.id);
+  if (req) { req.status = ok ? 'ready' : 'attention'; req.history.push({ at: Date.now(), text: `Copy ${ok ? 'finished' : 'had errors'}: ${job.name}` }); saveRequests(); }
   if (job.notify?.length && (job.autoSend ?? settings.notify.autoSend) && ok) {
-    const results = await notifier.jobFinished(job);
-    if (live) { live.notified = results; queue._changed(true); }
-    if (req && results.some((r) => r.ok)) { req.status = 'delivered'; req.history.push({ at: Date.now(), text: `Told ${results.filter((r) => r.ok).map((r) => r.to).join(', ')}` }); }
-    const told = results.filter((r) => r.ok), failed = results.filter((r) => !r.ok);
-    tell(failed.length ? 'Copy finished, message NOT sent' : 'Copy finished, message delivered',
-      [summary, ...told.map((r) => `✓ Told ${r.to}${r.route ? ` (${ROUTES[r.route] || r.route})` : ''}`), ...failed.map((r) => `✗ ${r.to}: ${r.error}`)].join('\n'), !failed.length, () => push('go', 'queue'));
+    let results;
+    try {
+      results = await notifier.jobFinished(job, { context: { kind: 'job', jobId: job.id, requestId: job.requestId || '' } });
+    } catch (e) {
+      activity(`Could not tell ${job.notify.map((n) => n.name).join(', ')}: ${e.message}`);
+      results = job.notify.map((n) => ({ to: n.name, sent: false, pending: false, status: 'failed', error: e.message }));
+    }
+    const allSent = results.length && results.every((r) => r.sent);
+    const anyPending = results.some((r) => r.pending);
+    tell(allSent ? 'Copy finished, message delivered'
+      : anyPending ? 'Copy finished, message NOT confirmed sent' : 'Copy finished, message NOT sent',
+      [summary, ...sendSummaryLines(results)].join('\n'), allSent, () => push('go', 'queue'));
   } else if (ok && job.notify?.length) tell('Copy finished', `${summary}\nNot sent automatically: press Notify now to tell ${job.notify.map((n) => n.name).join(', ')}`, true, () => push('go', 'queue'));
   else tell(ok ? 'Copy finished' : 'Copy finished with errors', `${summary}${ok ? '\nNo one to tell' : ''}`, ok, () => push('go', 'queue'));
   if (req) saveRequests();
 });
-const ROUTES = { 'whatsapp-web': 'WhatsApp on this PC', email: 'email' };
+const ROUTES = { 'whatsapp-web': 'WhatsApp on this PC', email: 'email', 'phone-reply': 'sent from the phone', 'phone-opened': 'opened on the phone', 'phone-tap-to-send': 'tap-to-send on the phone', manual: 'marked sent by hand' };
 // An alert here and on the paired phone: the copy is through, and whether the message went.
 function tell(title, body, ok, onClick) {
   toast(title, body, onClick);
@@ -208,7 +244,100 @@ function refreshFound() {
   push('status', channelStatus());
 }
 
-const notifier = new Notifier({ getTemplates: () => settings.notify.templates, sendEmail: sendMail, whatsapp, log: activity, trace: logf });
+const notifier = new Notifier({
+  getTemplates: () => settings.notify.templates, sendEmail: sendMail, whatsapp, log: activity, trace: logf,
+  // Persistent send outbox: a completion message survives restarts, is never
+  // sent twice for the same job/recipient, and pending sends stay visible
+  // until a person confirms them.
+  outboxStore: { load: () => readJSON('send-outbox.json', []), save: (rows) => writeJSON('send-outbox.json', rows) },
+  onChange: (snap) => { push('sends', notifier.pendingSends()); reconcileSend(snap); },
+});
+
+const SEND_WORDS = {
+  sent: 'sent', 'opened-unconfirmed': 'opened on the phone, not confirmed sent (tap Send there, then mark it sent)',
+  'tap-to-send-pending': 'waiting for a tap on the phone to send', ambiguous: 'not confirmed: check whether it went',
+  failed: 'not sent', queued: 'queued to send', sending: 'sending', cancelled: 'cancelled',
+};
+const hashText = (t) => crypto.createHash('sha256').update(String(t)).digest('hex').slice(0, 16);
+// One history line per send outcome, however often reconciliation runs.
+function noteOnce(req, key, text) {
+  req.sendNotes = req.sendNotes || [];
+  if (req.sendNotes.includes(key)) return false;
+  req.sendNotes = [...req.sendNotes, key].slice(-80);
+  req.history.push({ at: Date.now(), text });
+  return true;
+}
+function refreshPendingSends(req) {
+  const mine = notifier.pendingSends().filter((x) => x.context?.requestId === req.id);
+  req.pendingSendIds = mine.map((x) => x.id);
+  req.sendStatus = mine.length ? mine[0].status : null;
+  return mine;
+}
+// The one place send outcomes touch request/job state. Only a confirmed
+// 'sent' marks delivered/replied or sets checklist.sentAt; opened,
+// tap-to-send, ambiguous and failed keep the request open (and reminding).
+let _reconciling = false;
+function reconcileSend(snap) {
+  if (!snap || _reconciling) return;
+  const ctx = snap.context || {};
+  const req = ctx.requestId ? requests.find((r) => r.id === ctx.requestId) : null;
+  _reconciling = true;
+  try {
+    let dirty = false;
+    if (ctx.kind === 'job' && ctx.jobId) {
+      const live = queue.get(ctx.jobId);
+      if (live) {
+        const rk = `${snap.recipient?.channel}:${snap.recipient?.chat || snap.recipient?.address || snap.to}`;
+        const entry = { to: snap.to, recipientKey: rk, ok: snap.sent, sent: snap.sent, pending: snap.pending, status: snap.status,
+          route: snap.route, sendId: snap.id, error: snap.error, attempts: snap.attempts, actions: snap.actions };
+        const list = Array.isArray(live.notified) ? live.notified.filter((n) => n.sendId !== snap.id && n.recipientKey !== rk) : [];
+        live.notified = [...list, entry];
+        queue._changed(true);
+      }
+    }
+    if (!req) return;
+    const before = JSON.stringify([req.status, req.pendingSendIds, req.checklist?.sentAt]);
+    refreshPendingSends(req);
+    if (snap.status === 'sent') {
+      noteOnce(req, `${snap.id}:sent`, `✓ Told ${snap.to}${snap.route ? ` (${ROUTES[snap.route] || snap.route})` : ''}`);
+      if (ctx.kind === 'checklist' && req.checklist) {
+        const siblings = notifier.listOutbox({ limit: 500 }).filter((x) => x.context?.completionKey === ctx.completionKey);
+        if (new Set(siblings.filter((x) => x.sent).map((x) => `${x.recipient?.channel}:${x.recipient?.chat || x.recipient?.address || x.to}`)).size >= (ctx.recipientCount || 1) && !req.checklist.sentAt) {
+          req.checklist.sentAt = Date.now();
+          req.checklist.pendingSendIds = [];
+          if (!['closed', 'dismissed'].includes(req.status)) req.status = ctx.allDone ? 'delivered' : 'replied';
+        }
+      } else if (ctx.kind === 'job') {
+        const live = queue.get(ctx.jobId);
+        const recipients = new Set((live?.notify || []).map((n) => `${n.channel}:${n.chat || n.address || n.name}`));
+        const told = new Set((live?.notified || []).filter((n) => n.sent).map((n) => n.recipientKey));
+        if (live?.status === 'done' && recipients.size && [...recipients].every((n) => told.has(n))
+          && !['closed', 'dismissed'].includes(req.status)) req.status = 'delivered';
+      } else if (ctx.kind === 'reply' && !['closed', 'dismissed', 'delivered'].includes(req.status)) {
+        req.status = 'replied';
+      }
+    } else if (['opened-unconfirmed', 'tap-to-send-pending', 'ambiguous', 'failed'].includes(snap.status)) {
+      noteOnce(req, `${snap.id}:${snap.status}`,
+        `${snap.status === 'failed' ? '✗' : '…'} Message to ${snap.to} ${SEND_WORDS[snap.status]}${snap.error ? `: ${snap.error}` : ''}`);
+      if (ctx.kind === 'checklist' && req.checklist) {
+        req.checklist.pendingSendIds = notifier.pendingSends()
+          .filter((x) => x.context?.completionKey === ctx.completionKey).map((x) => x.id);
+      }
+      // Never delivered/replied on an unconfirmed send; keep it in front of
+      // the user (attention) unless a copy is still running for it.
+      if (!['closed', 'dismissed', 'delivered', 'replied', 'copying'].includes(req.status)) req.status = 'attention';
+      else if (['delivered', 'replied'].includes(req.status) && ctx.kind !== 'reply') req.status = 'attention';
+    }
+    refreshPendingSends(req);
+    dirty = JSON.stringify([req.status, req.pendingSendIds, req.checklist?.sentAt]) !== before;
+    if (dirty) saveRequests();
+  } finally { _reconciling = false; }
+}
+function sendSummaryLines(results) {
+  return results.map((r) => (r.sent
+    ? `✓ Told ${r.to}${r.route ? ` (${ROUTES[r.route] || r.route})` : ''}`
+    : `${r.pending ? '…' : '✗'} ${r.to}: ${SEND_WORDS[r.status] || r.status}${r.error ? ` — ${r.error}` : ''}`));
+}
 
 function channelStatus() {
   return {
@@ -341,12 +470,16 @@ const openRequests = () => requests.filter((r) => ['new', 'attention'].includes(
 
 // Anything left unanswered keeps coming back until it is dealt with.
 setInterval(() => {
-  const due = openRequests().filter((r) => Date.now() - r.receivedAt > settings.reminders.afterMin * 60000 && Date.now() - (r.remindedAt || 0) > settings.reminders.afterMin * 60000);
+  // Unanswered requests, plus any request whose message is still unconfirmed
+  // or failed: only a confirmed send stops the reminders.
+  const waiting = requests.filter((r) => ['new', 'attention'].includes(r.status)
+    || (r.pendingSendIds?.length && !['closed', 'dismissed', 'delivered', 'replied'].includes(r.status)));
+  const due = waiting.filter((r) => Date.now() - r.receivedAt > settings.reminders.afterMin * 60000 && Date.now() - (r.remindedAt || 0) > settings.reminders.afterMin * 60000);
   if (!due.length) return;
   due.forEach((r) => { r.remindedAt = Date.now(); });
   writeJSON('requests.json', requests);
   const oldest = Math.max(...due.map((r) => Date.now() - r.receivedAt));
-  toast(`${due.length} data request${due.length > 1 ? 's' : ''} waiting`, `${due.map((r) => r.from.name).slice(0, 4).join(', ')}. Oldest: ${Math.round(oldest / 3600000)} h`, () => push('go', 'requests'));
+  toast(`${due.length} data request${due.length > 1 ? 's' : ''} waiting`, `${due.map((r) => r.pendingSendIds?.length ? `${r.from.name} (message not confirmed sent)` : r.from.name).slice(0, 4).join(', ')}. Oldest: ${Math.round(oldest / 3600000)} h`, () => push('go', 'requests'));
 }, 5 * 60000);
 
 function recipientFor(req) {
@@ -395,6 +528,8 @@ function draftChecklist(req) {
 // One copy for one item, from wherever its data is now (a drive may have been plugged in since).
 async function queueItem(req, item) {
   if (item.kind === 'todo') { item.status = 'todo'; return; }
+  const liveJob = item.jobId && queue.get(item.jobId);
+  if (item.status === 'copying' && liveJob && !['done', 'failed', 'cancelled'].includes(liveJob.status)) return;
   if (item.row && !item.manual) Object.assign(item, sourceFor(item.row));
   if (!item.sources?.length) { item.status = 'waiting'; item.note = item.note || 'Nothing to copy yet'; return; }
   const id = await api.addJob({ sources: item.sources, dest: req.checklist.dest, name: item.title.slice(0, 80), notify: [], requestId: req.id, itemId: item.id, autoSend: false });
@@ -450,21 +585,57 @@ function checklistMessage(req) {
   });
 }
 
-async function sendChecklist(req, text) {
+// Send the completion message to every recipient. Idempotent per recipient
+// for the same message text: completing twice, or auto-send plus a manual
+// Complete, never tells anyone twice. Only confirmed sends set sentAt and
+// delivered/replied (reconcileSend); pending sends stay on the request.
+// Resolves { status: 'sent'|'pending'|'failed'|'partial', results }.
+// Throws only when nobody was sent to and nothing is pending.
+async function sendChecklist(req, text, opts = {}) {
   const c = req.checklist;
   const to = c.notify?.length ? c.notify : [recipientFor(req)].filter(Boolean);
   if (!to.length) throw new Error('This request was added by hand: no one to tell. Use Write reply… instead.');
-  const sent = [];
-  for (const r of to) {
-    try { await notifier.send(r, text, req.subject || 'Your data request'); sent.push(r.name); }
-    catch (e) { activity(`Could not tell ${r.name}: ${e.message}`); }
-  }
-  if (!sent.length) { tell(`${req.from.name}: message NOT sent`, 'The message could not be sent: see Activity', false, () => push('open-request', req.id)); throw new Error('The message could not be sent: see Activity'); }
+  const completionKey = `checklist:${req.id}:${hashText(text)}`;
   const n = c.items.filter(isDone).length;
-  tell(`${req.from.name}: message delivered`, `✓ Told ${sent.join(', ')}: ${n} of ${c.items.length} ready in ${c.dest}`, true, () => push('open-request', req.id));
-  c.sentAt = Date.now();
-  req.status = n === c.items.length ? 'delivered' : 'replied';
-  req.history.push({ at: Date.now(), text: `Told ${sent.join(', ')}: ${n} of ${c.items.length} ready` });
+  const allDone = n === c.items.length;
+  const results = [];
+  const seen = new Set();
+  const uniqueTo = to.filter((r) => { const rk = `${r.channel}:${r.chat || r.address || r.name}`; if (seen.has(rk)) return false; seen.add(rk); return true; });
+  seen.clear();
+  for (const r of uniqueTo) {
+    const rk = `${r.channel}:${r.chat || r.address || r.name}`;
+    const result = await notifier.send(r, text, req.subject || 'Your data request', {
+      idempotencyKey: `${completionKey}:${rk}`,
+      retryFailed: !!opts.retryFailed, force: !!opts.force,
+      context: { kind: 'checklist', requestId: req.id, completionKey, recipientCount: uniqueTo.length, allDone },
+    });
+    results.push({ to: r.name, ok: result.sent, sent: result.sent, pending: result.pending, status: result.status,
+      route: result.route, sendId: result.id, error: result.error, actions: result.actions, duplicate: !!result.duplicate });
+  }
+  const allSent = results.length && results.every((r) => r.sent);
+  const anySent = results.some((r) => r.sent);
+  const anyPending = results.some((r) => r.pending);
+  if (allSent) {
+    if (!c.sentAt) c.sentAt = Date.now();
+    c.pendingSendIds = [];
+    req.status = allDone ? 'delivered' : 'replied';
+    tell(`${req.from.name}: message delivered`, `✓ Told ${results.map((r) => r.to).join(', ')}: ${n} of ${c.items.length} ready in ${c.dest}`, true, () => push('open-request', req.id));
+  } else {
+    c.sentAt = null;
+    c.pendingSendIds = results.filter((r) => r.pending).map((r) => r.sendId);
+    if (!['closed', 'dismissed'].includes(req.status)) req.status = 'attention';
+    tell(`${req.from.name}: message ${anyPending ? 'NOT confirmed sent' : 'NOT sent'}`,
+      sendSummaryLines(results).join('\n'), false, () => push('open-request', req.id));
+  }
+  refreshPendingSends(req);
+  saveRequests();
+  const status = allSent ? 'sent' : anyPending ? 'pending' : anySent ? 'partial' : 'failed';
+  if (status === 'failed') {
+    const e = new Error(`The message could not be sent: ${results.map((r) => r.error).filter(Boolean).join('; ') || 'see Activity'}`);
+    e.results = results; e.status = status;
+    throw e;
+  }
+  return { status, results, sentAt: c.sentAt || null };
 }
 
 // After any item changes: still copying, all done (send, if allowed), or waiting for you.
@@ -472,6 +643,14 @@ async function checklistProgress(req) {
   const c = req.checklist;
   if (c?.state !== 'approved' || c.sentAt) return;
   if (c.items.some((i) => i.status === 'copying')) { req.status = 'copying'; return; }
+  // A completion message is already opened/tap-to-send/unconfirmed: sending
+  // another one now could duplicate it. Wait for a person to resolve it.
+  const pending = notifier.pendingSends().filter((x) => x.pending && x.context?.kind === 'checklist' && x.context?.requestId === req.id);
+  if (pending.length) {
+    req.status = 'attention';
+    c.pendingSendIds = pending.map((x) => x.id);
+    return;
+  }
   const n = c.items.filter(isDone).length;
   if (n === c.items.length && c.autoSend) {
     try { return await sendChecklist(req, checklistMessage(req)); } catch (e) { activity(`${req.from.name}: ${e.message}`); }
@@ -485,6 +664,7 @@ const api = {
   state: () => ({
     settings: { ...settings }, queue: queue.snapshot(), requests, activity: log,
     catalog: catalog.stats(), status: channelStatus(), templates: { ...TEMPLATES, ...settings.notify.templates },
+    sends: notifier.pendingSends(),
     version: app.getVersion(),
   }),
   setSettings: (patch) => {
@@ -507,6 +687,12 @@ const api = {
     return r.canceled ? [] : r.filePaths;
   },
   addJob: async (o) => {
+    for (const c of o.notify || []) {
+      if (!['whatsapp', 'email', 'phone'].includes(c.channel)) throw new Error(`Who to tell: unknown channel ${c.channel || '(blank)'}`);
+      if (c.channel === 'whatsapp' && !(c.chat || c.name)) throw new Error('Who to tell: a WhatsApp chat name is needed');
+      if (c.channel === 'email' && !c.address && !c.name) throw new Error('Who to tell: an email address is needed');
+      if (c.channel === 'email' && c.address && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(c.address)) throw new Error(`Who to tell: not an email address: ${c.address}`);
+    }
     // Copies from an LTO tape wait for you: start them once the drive light is steady.
     const tape = (o.sources || []).map(tapeFor).find(Boolean);
     const job = await queue.addJob({ ...o, held: tape ? `Waiting for tape ${tape.label || tape.root}. Start when the drive light is steady.` : '' });
@@ -515,28 +701,145 @@ const api = {
     saveSettings();
     for (const c of o.notify || []) rememberContact(c);
     const req = requests.find((r) => r.id === o.requestId);
-    if (req) { req.status = 'copying'; req.jobIds.push(job.id); req.history.push({ at: Date.now(), text: `Copy queued to ${o.dest}` }); saveRequests(); }
+    if (req) {
+      const wasTold = ['delivered', 'replied'].includes(req.status);
+      req.status = 'copying';
+      if (!req.jobIds.includes(job.id)) req.jobIds.push(job.id);
+      req.history.push({ at: Date.now(), text: `Copy queued to ${o.dest}${wasTold ? ' (already told once: another message will be sent when this finishes)' : ''}` });
+      saveRequests();
+    }
     activity(`Queued: ${job.name} → ${o.dest} (${job.files.length} files)`);
     return job.id;
   },
-  addFiles: (id, paths) => queue.addFiles(id, paths).then(() => true),
-  removeFile: (id, i) => queue.removeFile(id, i),
-  removeJob: (id) => queue.removeJob(id),
-  cancelJob: (id) => queue.cancelJob(id),
-  retryJob: (id) => queue.retryFailed(id),
+  addFiles: async (id, paths) => {
+    const job = queue.get(id);
+    if (!job) throw new Error('Job not found');
+    if (!Array.isArray(paths) || !paths.length) throw new Error('Add at least one file or folder');
+    const wasFinished = ['done', 'failed', 'cancelled'].includes(job.status);
+    const beforeCount = queue._totals(job).count;
+    const beforeSources = (job.sources || []).length;
+    await queue.addFiles(id, paths);
+    const added = queue._totals(job).count > beforeCount || (job.sources || []).length > beforeSources;
+    if (wasFinished && added) {
+      // A finished job with new files will finish again and must tell its
+      // recipients again: a new notify generation, stale badges cleared.
+      job.notifyGeneration = (job.notifyGeneration || 0) + 1;
+      job.notified = null;
+      job.completionHandled = null;
+      queue._changed(true);
+      const req = requests.find((r) => r.id === job.requestId);
+      if (req) {
+        const item = req.checklist?.items.find((i) => i.id === job.itemId);
+        if (item) { item.status = 'copying'; item.note = ''; if (req.checklist) req.checklist.sentAt = null; }
+        const wasTold = ['delivered', 'replied'].includes(req.status);
+        req.status = 'copying';
+        req.history.push({ at: Date.now(), text: `Files added to ${job.name}: copying again${wasTold ? ' (another message will be sent when it finishes)' : ''}` });
+        saveRequests();
+      }
+    } else if (wasFinished && !added) {
+      activity(`No new files added to ${job.name}: it already has them, so no new message will be sent`);
+    }
+    return true;
+  },
+  removeFile: (id, i) => {
+    const job = queue.get(id);
+    queue.removeFile(id, i);
+    if (job && ['done', 'failed'].includes(job.status) && job.notified) {
+      job.notifiedStale = true; // the message already sent described other files
+      queue._changed(true);
+    }
+  },
+  removeJob: (id) => {
+    const job = queue.get(id);
+    if (!job) return;
+    if (job.status === 'running') {
+      // Vanishes after cancelling, with no job-finished event (see watcher).
+      pendingRemovals.set(id, { requestId: job.requestId, itemId: job.itemId, name: job.name });
+      queue.removeJob(id);
+      return;
+    }
+    const { requestId, itemId, name } = job;
+    queue.removeJob(id);
+    const req = requests.find((r) => r.id === requestId);
+    if (req) {
+      const item = req.checklist?.items.find((i) => i.id === itemId);
+      if (item && item.status === 'copying') Object.assign(item, { status: 'waiting', note: 'Copy removed' });
+      if (!['closed', 'dismissed', 'delivered', 'replied'].includes(req.status)) req.status = 'attention';
+      req.history.push({ at: Date.now(), text: `Copy removed: ${name}` });
+      saveRequests();
+    }
+  },
+  cancelJob: async (id) => {
+    const job = queue.get(id);
+    if (!job) return;
+    const immediate = ['queued', 'held'].includes(job.status);
+    queue.cancelJob(id);
+    if (immediate) {
+      // No job-finished event for a job that never ran: reconcile here.
+      const req = requests.find((r) => r.id === job.requestId);
+      if (req) {
+        const item = req.checklist?.items.find((i) => i.id === job.itemId);
+        if (item) Object.assign(item, { status: 'waiting', note: 'Copy cancelled' });
+        req.history.push({ at: Date.now(), text: `Copy cancelled: ${job.name}` });
+        if (item) await checklistProgress(req);
+        else if (!['closed', 'dismissed', 'delivered', 'replied'].includes(req.status)) req.status = 'attention';
+        saveRequests();
+      }
+    }
+    // Running: the job-finished handler reconciles when it stops.
+  },
+  retryJob: (id) => {
+    const job = queue.get(id);
+    if (!job) return;
+    job.notifyGeneration = (job.notifyGeneration || 0) + 1;
+    job.notified = null;
+    job.completionHandled = null;
+    queue.retryFailed(id);
+    const req = requests.find((r) => r.id === job.requestId);
+    if (req) {
+      const item = req.checklist?.items.find((i) => i.id === job.itemId);
+      if (item) { item.status = 'copying'; item.note = ''; if (req.checklist) req.checklist.sentAt = null; }
+      req.status = 'copying';
+      req.history.push({ at: Date.now(), text: `Copying again: ${job.name}` });
+      saveRequests();
+    }
+  },
   holdJob: (id, on) => queue.hold(id, on),
   moveJob: (id, d) => queue.move(id, d),
   updateJob: (id, patch) => { queue.update(id, patch); const j = queue.get(id); if (j && 'autoSend' in patch) j.autoSend = patch.autoSend; },
   pause: () => queue.pause(),
   resume: () => queue.resume(),
   skip: () => queue.skipCurrent(),
-  clearFinished: () => queue.clearFinished(),
-  notifyJob: async (id) => {
+  clearFinished: () => {
+    const gone = queue.jobs.filter((j) => ['done', 'cancelled'].includes(j.status));
+    queue.clearFinished();
+    for (const job of gone) {
+      const req = requests.find((r) => r.id === job.requestId);
+      if (req && req.status === 'copying') { req.status = 'attention'; req.history.push({ at: Date.now(), text: `Finished copy cleared: ${job.name}` }); }
+    }
+    saveRequests();
+  },
+  // Manual "Notify now". Idempotent: recipients already confirmed sent for
+  // this job generation are not told again unless opts.force ("tell again",
+  // after a warning). Failed sends are retried; pending sends are returned
+  // as pending, never resent blindly.
+  notifyJob: async (id, opts = {}) => {
     const j = queue.get(id);
-    const results = await notifier.jobFinished({ ...j, ...queue._totals(j) });
-    j.notified = results; queue._changed(true);
+    if (!j) throw new Error('Job not found');
+    if (!['done', 'failed'].includes(j.status)) throw new Error(`This copy is ${j.status}: wait until it finishes before telling anyone`);
+    if (!j.notify?.length) throw new Error('No one to tell for this copy');
+    const results = await notifier.jobFinished({ ...j, ...queue._totals(j) },
+      { force: !!opts.force, retryFailed: true, context: { kind: 'job', jobId: j.id, requestId: j.requestId || '' } });
+    const live = queue.get(id);
+    if (live) { live.notified = results; queue._changed(true); }
     return results;
   },
+  // Pending/failed sends and the actions a person can take on them.
+  pendingSends: () => notifier.pendingSends(),
+  markSendSent: (id) => notifier.markSent(id),
+  markSendFailed: (id) => notifier.markFailed(id),
+  retrySend: (id, opts = {}) => notifier.retrySend(id, { force: !!opts.force }),
+  cancelSend: (id) => notifier.cancelSend(id),
   previewJobMessage: (o) => notifier.messageForJob({ name: o.name || 'your data', status: 'done', count: '…', done: '…', failed: 0, bytesTotal: 0, dest: o.dest, message: o.message }, o.recipient || { name: '' }),
   reveal: (p) => shell.showItemInFolder(p),
   openPath: (p) => shell.openPath(p),
@@ -580,10 +883,18 @@ const api = {
     return r;
   },
   reanalyse: async (id) => { const r = requests.find((x) => x.id === id); await analyseRequest(r); saveRequests(); return r; },
-  setRequest: (id, patch) => {
-    const r = requests.find((x) => x.id === id);
-    Object.assign(r, patch);
-    if (patch.status) r.history.push({ at: Date.now(), text: `Marked ${patch.status}` });
+  setRequest: (id, patch = {}) => {
+    const r = reqById(id);
+    // Only these fields may be patched this way; history, sender, checklist
+    // and send state change through their own paths.
+    const allowed = {};
+    if ('status' in patch) {
+      if (!['new', 'maybe', 'attention', 'copying', 'ready', 'replied', 'delivered', 'closed', 'dismissed'].includes(patch.status)) throw new Error(`Unknown status ${patch.status}`);
+      allowed.status = patch.status;
+    }
+    if ('matches' in patch) allowed.matches = patch.matches;
+    Object.assign(r, allowed);
+    if (allowed.status) r.history.push({ at: Date.now(), text: `Marked ${allowed.status}` });
     saveRequests();
   },
   // "Never a request from this sender": senders [{ channel, from }] or request ids.
@@ -638,17 +949,32 @@ const api = {
     const r = requests.find((x) => x.id === id);
     return fill(settings.notify.templates.notFound || TEMPLATES.notFound, { name: firstName(r.from.name), query: r.analysis.summary });
   },
-  replyToRequest: async (id, text, recipient) => {
-    const r = requests.find((x) => x.id === id);
+  // Resolves the send result: { status: 'sent'|'opened-unconfirmed'|... }.
+  // Only 'sent' marks the request replied (reconcileSend). Throws on a
+  // definite failure so the UI shows the error; pending resolves so the UI
+  // can show "tap Send, then mark sent".
+  replyToRequest: async (id, text, recipient, opts = {}) => {
+    const r = reqById(id);
     const to = recipient || recipientFor(r);
     if (!to) throw new Error('This request was added by hand: choose who to send it to');
-    const route = await notifier.send(to, text, r.subject || 'Your data request');
-    r.status = 'replied';
-    r.history.push({ at: Date.now(), text: `Replied on ${to.channel}${route && route !== to.channel ? ` (${route})` : ''}:${text.split('\n')[0].slice(0, 80)}` });
+    const result = await notifier.send(to, text, r.subject || 'Your data request', {
+      idempotencyKey: opts.idempotencyKey || `reply:${r.id}:${hashText(text)}:${to.channel}:${to.chat || to.address || to.name}`,
+      retryFailed: true, force: !!opts.force,
+      context: { kind: 'reply', requestId: r.id },
+    });
+    if (result.sent) {
+      noteOnce(r, `${result.id}:reply-text`, `Replied on ${to.channel}${result.route && result.route !== to.channel ? ` (${result.route})` : ''}: ${String(text).split('\n')[0].slice(0, 80)}`);
+    }
+    refreshPendingSends(r);
     saveRequests();
-    return true;
+    if (result.status === 'failed') {
+      const e = new Error(result.error || 'The message could not be sent');
+      e.result = result;
+      throw e;
+    }
+    return result;
   },
-  sendTo: (recipient, text) => notifier.send(recipient, text),
+  sendTo: (recipient, text, opts = {}) => notifier.send(recipient, text, 'Your data request', opts),
 
   // Checklist (see draftChecklist): draft from the message, change, approve, then tick off.
   draftChecklist: (id) => { const r = reqById(id); r.checklist = draftChecklist(r); saveRequests(); return r.checklist; },
@@ -661,6 +987,7 @@ const api = {
   },
   approveChecklist: async (id, c) => {
     const r = reqById(id);
+    if (r.checklist?.state === 'approved' && !c) throw new Error('This list is already approved and copying');
     if (c) api.saveChecklist(id, c);
     const cl = r.checklist;
     if (!cl?.items.length) throw new Error('The list is empty: add at least one item');
@@ -716,7 +1043,13 @@ const api = {
     else if (action === 'unavailable') Object.assign(item, { status: 'unavailable', note: String(note).trim() || 'Not available' });
     else if (action === 'reopen') Object.assign(item, { status: item.kind === 'todo' ? 'todo' : 'waiting', note: '' });
     else throw new Error(`Unknown action ${action}`);
-    if (c.state === 'approved') { if (action === 'reopen') c.sentAt = null; await checklistProgress(r); }
+    if (c.state === 'approved') {
+      if (c.sentAt && ['reopen', 'copy', 'done', 'unavailable', 'remove', 'link'].includes(action)) {
+        c.sentAt = null;
+        r.history.push({ at: Date.now(), text: 'Checklist changed after the message was sent: complete it again to tell them' });
+      }
+      await checklistProgress(r);
+    }
     else c.edited = true;
     saveRequests();
   },
@@ -741,7 +1074,7 @@ const api = {
   },
   checklistMessage: (id) => checklistMessage(reqById(id)),
   // Send now, with what is done and why the rest is not.
-  completeRequest: async (id, text) => { const r = reqById(id); await sendChecklist(r, String(text || '').trim() || checklistMessage(r)); saveRequests(); return true; },
+  completeRequest: async (id, text, opts = {}) => { const r = reqById(id); const out = await sendChecklist(r, String(text || '').trim() || checklistMessage(r), { retryFailed: true, force: !!opts.force }); saveRequests(); return out; },
   imageData: (p) => imageData(p),
   pasteImage: () => { const img = clipboard.readImage(); return img.isEmpty() ? null : img.toDataURL(); },
 
@@ -750,7 +1083,7 @@ const api = {
     const r = await whatsapp.importOpenChat();
     return incoming({ channel: 'whatsapp', externalId: `wa-import:${r.chat}:${Date.now()}`, from: { name: r.chat, chat: r.chat }, text: r.text, images: r.images, receivedAt: Date.now() });
   },
-  testWhatsApp: (chat) => whatsapp.send(chat, 'Test from AV Courier ✓'),
+  testWhatsApp: async (chat) => { const r = await whatsapp.send(chat, 'Test from AV Courier ✓'); return { status: 'sent', route: 'whatsapp-web', chat: r.chat || chat }; },
   // Who to tell: the chats seen in WhatsApp's chat list.
   whatsappChats: () => ({ status: whatsapp.status, chats: whatsapp.chats }),
   // Finds the chat without opening it or sending anything.
@@ -768,6 +1101,7 @@ const api = {
       '', '----- settings', JSON.stringify({ ...settings, email: { ...settings.email, googleClientId: settings.email.googleClientId ? 'set' : '' } }, null, 1),
       '', '----- queue', JSON.stringify(jobs, null, 1),
       '', '----- requests (latest 30)', JSON.stringify(reqs, null, 1),
+      '', '----- pending/failed sends', JSON.stringify(notifier.pendingSends().map((x) => ({ ...x, text: clip(x.text, 200) })), null, 1),
       '', '----- log (7 days)', logf.recent(7),
     ].join('\n');
     fs.writeFileSync(r.filePath, text);
@@ -862,6 +1196,10 @@ function applySync() {
 remote = new Remote({
   api, log: activity,
   store: { load: () => readJSON('phones.json', []), save: (d) => writeJSON('phones.json', d) },
+  outboxStore: { load: () => readJSON('phone-outbox.json', []), save: (rows) => writeJSON('phone-outbox.json', rows) },
+  // A phone acknowledgement that arrives after a timeout resolves the
+  // notifier entry (and, through it, the request) truthfully.
+  onSendOutcome: (o) => { if (o.sendId) notifier.applyOutcome(o.sendId, o); },
   encrypt: (s) => safeStorage.encryptString(s).toString('base64'),
   decrypt: (b) => safeStorage.decryptString(Buffer.from(b, 'base64')),
 });
@@ -954,6 +1292,22 @@ app.whenReady().then(() => {
   drives.scan().then(refreshFound);
   drives.watch(refreshFound);
   if (queue.jobs.some((j) => j.status === 'queued') && !queue.paused) queue._kick();
+  // Pending sends survive restarts: re-attach them to their requests, tell
+  // the UI/phone, and retry safe failures whose backoff has elapsed.
+  for (const r of requests) refreshPendingSends(r);
+  push('sends', notifier.pendingSends());
+  const retrySends = () => notifier.retryDue((snap) => {
+    const ctx = snap.context || {};
+    const req = ctx.requestId ? requests.find((r) => r.id === ctx.requestId) : null;
+    if (req && ['closed', 'dismissed'].includes(req.status)) return false;
+    if (ctx.kind === 'job') { const j = queue.get(ctx.jobId); return !!j && ['done', 'failed'].includes(j.status); }
+    if (ctx.kind === 'checklist') return !!req?.checklist && !req.checklist.sentAt;
+    return true;
+  }).then((rs) => {
+    for (const r of rs) activity(`Retried message to ${r.to}: ${SEND_WORDS[r.status] || r.status}`);
+  }).catch((e) => logf.error('Send retry failed', e));
+  setTimeout(retrySends, 20000);
+  setInterval(retrySends, 60000);
   if (process.env.AVC_SMOKE) require('./smoke')({ win, api, queue, out: process.env.AVC_SMOKE });
 });
 
