@@ -2,6 +2,81 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const call = (m, ...a) => window.api.call(m, ...a);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// ---------------------------------------------------------------- drive labels
+// The backend's `where` is often just a root ("E:") with the volume label dropped.
+// Enrich it from the connected-drives list so the label you must physically find
+// ("DD-FOR-VAT-MD1-LTO-015", "HD 2026") is the biggest, brightest thing on screen.
+const normRoot = (p) => String(p || '').replace(/\//g, '\\').replace(/\\{2,}/g, '\\').replace(/\\+$/, '').toLowerCase();
+function driveInfoFor(pathOrWhere) {
+  const drives = S?.status?.drives?.drives || [];
+  const v = String(pathOrWhere || '');
+  if (!v) return null;
+  const nv = normRoot(v);
+  return drives.find((d) => normRoot(d.root) && (nv === normRoot(d.root) || nv.startsWith(normRoot(d.root) + '\\')))
+    || drives.find((d) => d.label && (d.label === v || v === `Tape ${d.label}`))
+    || drives.find((d) => normRoot(d.root).split('\\').pop() === nv)
+    || null;
+}
+// o: { where, path, tape, offline, network, sub } -> prominent, wrapping, full label.
+function driveLabelHtml(o = {}, compact = false) {
+  const info = driveInfoFor(o.path || o.where);
+  const tape = o.tape || (info?.tape ? info.label || info.root : '') || (/^Tape\s+/i.test(o.where || '') ? String(o.where).replace(/^Tape\s+/i, '') : '');
+  const network = o.network ?? info?.network;
+  let name = (info?.label && !tape ? info.label : '') || o.where || (info ? info.root : '') || '';
+  if (!name && o.path) { // derive the volume, never print the whole path as the label
+    const pth = String(o.path);
+    name = /^\/Volumes\/([^/]+)/.exec(pth)?.[1]
+      || /^\\\\([^\\]+\\[^\\]+)/.exec(pth)?.[1]
+      || /^[A-Za-z]:/.exec(pth)?.[0]
+      || pth.split(/[\\/]/).filter(Boolean)[0] || 'Unknown drive';
+  }
+  if (!name) name = 'Unknown drive';
+  name = String(name).replace(/[\\/]+$/, '');
+  if (tape) name = tape;
+  else if (/^[A-Za-z]:$/.test(name)) name = `Drive ${name}`;
+  const root = info?.root ? String(info.root).replace(/[\\/]+$/, '') : (/^[A-Za-z]:$/.test(String(o.where || '')) ? o.where : '');
+  const kind = tape ? 'tape' : network ? 'nas' : 'disk';
+  const icon = tape ? '📼' : network ? '🗄' : '💽';
+  const kindWord = tape ? (o.offline ? 'LTO tape · not loaded' : 'LTO tape') : network ? 'NAS share' : 'Hard drive';
+  const subParts = [kindWord, root && root.toLowerCase() !== name.toLowerCase() && !name.includes(root) ? root : '', o.sub || ''].filter(Boolean);
+  const full = [name, ...subParts, o.path || ''].filter(Boolean).join(' · ');
+  return `<span class="drive-label ${kind}${o.offline ? ' offline' : ''}${compact ? ' compact' : ''}" title="${esc(full)}"><span class="dl-ic" aria-hidden="true">${icon}</span><span class="dl-main"><span class="dl-name">${esc(name)}</span><span class="dl-sub">${esc(subParts.join(' · '))}</span></span></span>`;
+}
+// "Vatsalya Bkp Device: HDD 123 · Amba Video Bkp Device: LTO 45" -> labelled chips,
+// device value big/bold; also accepts row.locations [{label, value}].
+function backupChipsHtml(backups) {
+  const pairs = Array.isArray(backups)
+    ? backups.map((l) => [String(l.label || '').replace(/\s*backup$/i, ''), l.value])
+    : String(backups || '').split(' · ').map((part) => { const i = part.indexOf(': '); return i > 0 ? [part.slice(0, i), part.slice(i + 2)] : ['', part]; });
+  const shown = pairs.filter(([, v]) => v);
+  if (!shown.length) return '';
+  return `<div class="backup-chips" aria-label="Catalogue backup locations">${shown.map(([k, v]) => `<span class="backup-chip" title="${esc(k ? `${k}: ${v}` : v)}">${k ? `<span class="bk-k">${esc(k)}</span>` : ''}<span class="bk-v">${esc(v)}</span></span>`).join('')}</div>`;
+}
+// Plain-language confidence instead of cryptic why-codes.
+function confidenceOf(r) {
+  const why = r.why || [];
+  if (why.includes('id') || why.some((w) => /^episode /.test(w))) return ['strong', 'Exact match'];
+  if (why.some((w) => /^folder /.test(w)) || (r.score || 0) >= 70) return ['strong', 'Very likely'];
+  if ((r.score || 0) >= 30 || why.length) return ['good', 'Likely'];
+  return ['possible', 'Possible — check'];
+}
+function whyText(r) {
+  const parts = (r.why || []).map((w) => w === 'id' ? 'same ID' : /^folder /.test(w) ? `folder ${w.slice(7)}` : /^episode /.test(w) ? w : /^\d{4}/.test(w) ? `date ${w}` : w);
+  return parts.length ? `Matched: ${[...new Set(parts)].join(', ')}` : 'Matched the words you typed';
+}
+const validEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || '').trim());
+function fieldError(input, msg) {
+  if (!input) { toast(msg, true); return false; }
+  input.setAttribute('aria-invalid', 'true');
+  let e = input.parentElement?.querySelector('.field-error');
+  if (!e) { e = document.createElement('div'); e.className = 'field-error'; e.setAttribute('role', 'alert'); input.after(e); }
+  e.textContent = msg; input.focus(); input.select?.();
+  input.addEventListener('input', () => { input.removeAttribute('aria-invalid'); e.remove(); }, { once: true });
+  return false;
+}
+const announce = (t) => { const el = $('#live'); if (el) el.textContent = t; };
+
 const fileUrl = (p) => 'file:///' + p.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/').replace(/^([A-Za-z])%3A/, '$1:');
 
 function bytes(n) {
@@ -22,7 +97,7 @@ function ago(t) {
 }
 function toast(text, bad) {
   const d = document.createElement('div');
-  d.textContent = text; if (bad) d.className = 'bad';
+  d.textContent = text; if (bad) d.className = 'bad'; d.setAttribute('role', bad ? 'alert' : 'status');
   $('#toast').append(d); setTimeout(() => d.remove(), bad ? 7000 : 3500);
 }
 async function run(fn, okText) {
@@ -37,6 +112,70 @@ let reqFilter = 'open';
 let selReq = null;
 const reqTabs = {}; // request id -> 'checklist' | 'matches', the tab last chosen on it
 const ticked = new Set(); // requests ticked for "Not a request"
+
+
+// ---------------------------------------------------------------- preserve UI state
+// Queue/request/status pushes rebuild regions; never wipe what is being typed,
+// ticked, focused or scrolled. Capture before a render, restore after it.
+const PRESERVE_IDS = ['f-q', 'f-filter', 'rd-q', 'cl-text', 'cl-dest', 'cl-auto', 'wa-test-chat',
+  'r-search', 'r-sort', 'r-channel', 'r-age', 'nr-name', 'nr-ch', 'nr-addr', 'nr-text',
+  'j-dest', 'j-name', 'j-ch', 'j-to', 'j-msg', 'j-auto', 'rp-ch', 'rp-to', 'rp-text', 'ask-text'];
+let preserving = 0;
+const dirtyFields = new Set(); let rowsTouched = false;
+document.addEventListener('input', (e) => { if (PRESERVE_IDS.includes(e.target.id)) dirtyFields.add(e.target.id); }, true);
+document.addEventListener('change', (e) => {
+  if (PRESERVE_IDS.includes(e.target.id)) dirtyFields.add(e.target.id);
+  if (e.target.matches?.('#rd-matches input[data-row]')) rowsTouched = true;
+}, true);
+let lastSelReq = null;
+function captureUi() {
+  if (typeof selReq !== 'undefined' && selReq !== lastSelReq) {
+    lastSelReq = selReq; rowsTouched = false;
+    for (const id of ['rd-q', 'cl-text', 'cl-dest', 'cl-auto']) dirtyFields.delete(id);
+  }
+  const fields = {};
+  for (const id of PRESERVE_IDS) {
+    const el = document.getElementById(id);
+    if (el && dirtyFields.has(id)) fields[id] = el.type === 'checkbox' ? { checked: el.checked } : { value: el.value };
+  }
+  const rows = $$('#rd-matches input[data-row]').filter((c) => c.checked).map((c) => c.dataset.row);
+  const ae = document.activeElement;
+  const focus = ae && PRESERVE_IDS.includes(ae.id)
+    ? { id: ae.id, start: ae.selectionStart, end: ae.selectionEnd } : null;
+  const scroll = {};
+  for (const sel of ['main', '#r-list', '.reswrap', '.files', '.msg']) {
+    $$(sel).forEach((el, i) => { if (el.scrollTop) scroll[`${sel}:${i}`] = el.scrollTop; });
+  }
+  return { fields, rows, focus, scroll, hadRows: rowsTouched && !!$('#rd-matches input[data-row]') };
+}
+function restoreUi(cap) {
+  if (!cap) return;
+  for (const [id, v] of Object.entries(cap.fields)) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if ('checked' in v) { if (el.type === 'checkbox') el.checked = v.checked; }
+    else if (el.value !== v.value) el.value = v.value;
+  }
+  if (cap.hadRows && $('#rd-matches input[data-row]')) {
+    $$('#rd-matches input[data-row]').forEach((c) => { c.checked = cap.rows.includes(c.dataset.row); });
+  }
+  for (const [key, top] of Object.entries(cap.scroll)) {
+    const i = +key.split(':').pop(); const sel = key.slice(0, key.lastIndexOf(':'));
+    const el = $$(sel)[i]; if (el) el.scrollTop = top;
+  }
+  if (cap.focus) {
+    const el = document.getElementById(cap.focus.id);
+    if (el && document.activeElement !== el) {
+      el.focus({ preventScroll: true });
+      try { el.setSelectionRange(cap.focus.start, cap.focus.end); } catch { /* select/number inputs */ }
+    }
+  }
+}
+function withPreserved(fn) {
+  if (preserving) return fn();
+  const cap = captureUi(); preserving++;
+  try { return fn(); } finally { preserving--; restoreUi(cap); }
+}
 
 // ---------------------------------------------------------------- navigation
 function go(p) {
@@ -54,7 +193,8 @@ const STATUS = {
 };
 const FSTATUS = { pending: '', copying: 'info', verifying: 'info', done: 'ok', skipped: 'warn', failed: 'bad', removed: '' };
 
-function renderQueue() {
+function renderQueue() { return withPreserved(renderQueueInner); }
+function renderQueueInner() {
   const q = S.queue;
   $('#q-pause').textContent = q.paused ? 'Resume' : 'Pause';
   $('#q-pause').classList.toggle('primary', q.paused);
@@ -86,14 +226,14 @@ function renderQueue() {
     const [label, cls] = STATUS[j.status] || [j.status, ''];
     const pct = j.bytesTotal ? (j.bytesDone / j.bytesTotal) * 100 : 0;
     const who = (j.notify || []).map((n) => `<span class="chip">${n.channel === 'whatsapp' ? 'WA' : '✉'} ${esc(n.name)}</span>`).join('');
-    const told = (j.notified || []).map((n) => `<span class="badge ${n.ok ? 'ok' : 'bad'}" title="${esc(n.error || '')}">${n.ok ? 'told' : 'not told'} ${esc(n.to)}</span>`).join(' ');
+    const told = (j.notified || []).map((n) => { const st = n.state && n.state !== 'sent' ? SEND_STATE[n.state] || n.state : n.ok ? 'told' : 'not told'; return `<span class="badge ${n.ok && (!n.state || n.state === 'sent') ? 'ok' : 'warn'}" title="${esc(n.error || st)}">${esc(st)}: ${esc(n.to)}</span>`; }).join(' ');
     const open = openJobs.has(j.id);
     return `<div class="job ${j.status}" data-id="${j.id}">
       <div class="job-head" data-a="toggle">
         <div class="row"><span class="name">${esc(j.name)}</span><span class="badge ${cls}">${label}</span>${j.autoSend === false && j.notify?.length ? '<span class="badge">manual notify</span>' : ''}</div>
         <div class="acts">
-          ${idx > 0 ? '<button class="btn sm ghost" data-a="up" title="Move up">▲</button>' : ''}
-          ${idx < q.jobs.length - 1 ? '<button class="btn sm ghost" data-a="down" title="Move down">▼</button>' : ''}
+          ${idx > 0 ? '<button class="btn sm ghost" data-a="up" aria-label="Move job up" title="Move up">▲</button>' : ''}
+          ${idx < q.jobs.length - 1 ? '<button class="btn sm ghost" data-a="down" aria-label="Move job down" title="Move down">▼</button>' : ''}
           <button class="btn sm" data-a="add" title="Add files to this job">+ Files</button>
           ${j.status === 'queued' ? '<button class="btn sm" data-a="hold">Hold</button>' : ''}
           ${j.status === 'held' ? `<button class="btn sm ${j.holdReason ? 'primary' : ''}" data-a="unhold" title="${esc(j.holdReason || '')}">${j.holdReason ? 'Tape ready — start' : 'Release'}</button>` : ''}
@@ -101,8 +241,8 @@ function renderQueue() {
           ${j.failed ? '<button class="btn sm" data-a="retry">Retry failed</button>' : ''}
           ${['done', 'failed'].includes(j.status) && j.notify?.length ? '<button class="btn sm" data-a="notify">Notify now</button>' : ''}
           ${j.report ? '<button class="btn sm ghost" data-a="report">Report</button>' : ''}
-          <button class="btn sm ghost" data-a="dest" title="Open destination">📂</button>
-          <button class="btn sm ghost danger" data-a="remove" title="Remove from queue">✕</button>
+          <button class="btn sm ghost" data-a="dest" aria-label="Open destination folder" title="Open destination">📂</button>
+          <button class="btn sm ghost danger" data-a="remove" aria-label="Remove job from queue" title="Remove from queue">✕</button>
         </div>
         <div class="small">${j.needsScan ? `${j.sources.length} item(s), files listed when the tape is ready` : `${j.count} files · ${bytes(j.bytesTotal)}`} → ${esc(j.dest)}${j.holdReason ? ` · <span style="color:var(--warn)">⏸ ${esc(j.holdReason)}</span>` : ''}${j.error ? ` · <span style="color:var(--bad)">${esc(j.error)}</span>` : ''}${j.failed ? ` · ${j.failed} failed` : ''}${j.skipped ? ` · ${j.skipped} skipped` : ''}</div>
         <div><div class="bar thin ${j.status === 'done' ? 'ok' : ''}"><div style="width:${pct}%"></div></div><div class="chips">${who} ${told}</div></div>
@@ -111,7 +251,7 @@ function renderQueue() {
         <td class="st"><span class="badge ${FSTATUS[f.status] || ''}">${f.status}</span></td>
         <td title="${esc(f.src)}">${esc(f.rel)}</td><td>${bytes(f.size)}</td>
         <td class="small">${esc(f.error || f.note || (f.verified ? 'verified' : ''))}</td>
-        <td>${['pending', 'failed', 'skipped', 'copying', 'verifying'].includes(f.status) ? `<button class="btn sm ghost" data-a="rmfile" data-i="${i}" title="Remove from this job">✕</button>` : ''}</td></tr>`).join('')}</table></div>` : ''}
+        <td>${['pending', 'failed', 'skipped', 'copying', 'verifying'].includes(f.status) ? `<button class="btn sm ghost" data-a="rmfile" data-i="${i}" aria-label="Remove ${esc(f.rel)} from this job" title="Remove from this job">✕</button>` : ''}</td></tr>`).join('')}</table></div>` : ''}
     </div>`;
   }).join('');
   const waiting = q.jobs.filter((j) => ['queued', 'running'].includes(j.status)).length;
@@ -187,7 +327,7 @@ function choose(title, options) {
 }
 
 function recipientChip(r, i) {
-  return `<span class="chip">${r.channel === 'whatsapp' ? 'WhatsApp' : 'Email'}: ${esc(r.name)}${r.address ? ` &lt;${esc(r.address)}&gt;` : ''}<button type="button" data-rm="${i}">✕</button></span>`;
+  return `<span class="chip">${r.channel === 'whatsapp' ? 'WhatsApp' : 'Email'}: ${esc(r.name)}${r.address ? ` &lt;${esc(r.address)}&gt;` : ''}<button type="button" data-rm="${i}" aria-label="Remove ${esc(r.name)}">✕</button></span>`;
 }
 
 // A WhatsApp chat found (or not) in WhatsApp's search, before anything is sent to it.
@@ -198,22 +338,24 @@ function checkedChip(r, i) {
     : c.state === 'missing' ? '<span class="bad-t" title="WhatsApp has no chat with exactly this name">✗ not found</span>'
     : c.state === 'unknown' ? `<span class="warn-t" title="${esc(c.why || '')}">not checked</span>` : '';
   const alt = c.state === 'missing' && c.similar?.length ? `<div class="small">Did you mean ${c.similar.map((x) => `<button type="button" class="btn sm ghost" data-use="${i}" data-name="${esc(x)}">${esc(x)}</button>`).join(' ')}</div>` : '';
-  return `<span class="chip">${r.channel === 'whatsapp' ? 'WhatsApp' : 'Email'}: ${esc(r.name)}${r.address ? ` &lt;${esc(r.address)}&gt;` : ''} ${mark}<button type="button" data-rm="${i}">✕</button></span>${alt}`;
+  return `<span class="chip">${r.channel === 'whatsapp' ? 'WhatsApp' : 'Email'}: ${esc(r.name)}${r.address ? ` &lt;${esc(r.address)}&gt;` : ''} ${mark}<button type="button" data-rm="${i}" aria-label="Remove ${esc(r.name)}">✕</button></span>${alt}`;
 }
 
 // o: { sources, dest, name, notify, requestId, message }
 async function newJob(o) {
-  const st = { sources: o.sources || [], dest: o.dest || S.settings.recentDest[0] || '', notify: o.notify || [], autoSend: S.settings.notify.autoSend, chats: [], wa: '', checks: [] };
+  const st = { sources: o.sources || [], dest: o.dest || S.settings.recentDest[0] || '', notify: o.notify || [], autoSend: S.settings.notify.autoSend, chats: [], wa: '', checks: [], ch: 'whatsapp', to: '' };
   const body = $('#dlg-body');
   // The chats in WhatsApp's chat list, then people told before.
   const options = (ch) => ch === 'email'
     ? S.settings.contacts.filter((c) => c.address).map((c) => `<option value="${esc(c.address)}">${esc(c.name)}</option>`).join('')
     : [...st.chats.map((c) => `<option value="${esc(c.chat)}">${c.group ? 'Group' : 'Chat'}</option>`),
       ...S.settings.contacts.filter((c) => c.chat && !st.chats.some((x) => x.chat === c.chat)).map((c) => `<option value="${esc(c.chat)}">told before</option>`)].join('');
+  let refreshPreflight = null;
   const drawWho = () => {
     $('#j-who').innerHTML = st.notify.map(checkedChip).join('') || '<span class="muted small">No one</span>';
     body.querySelectorAll('[data-rm]').forEach((b) => b.onclick = () => { st.notify.splice(+b.dataset.rm, 1); drawWho(); });
     body.querySelectorAll('[data-use]').forEach((b) => b.onclick = () => { const r = st.notify[+b.dataset.use]; r.name = r.chat = b.dataset.name; check(r); });
+    refreshPreflight?.();
   };
   // Typed into WhatsApp's search and cleared again: no chat is opened, nothing is sent.
   const check = (r) => {
@@ -228,6 +370,10 @@ async function newJob(o) {
   const addWho = (v) => {
     v = v.trim(); if (!v) return null;
     const ch = $('#j-ch').value;
+    if (ch === 'email' && !validEmail(v) && !S.settings.contacts.some((c) => c.address === v)) {
+      fieldError($('#j-to'), 'That does not look like an email address — check it before adding.');
+      return null;
+    }
     const known = S.settings.contacts.find((c) => (c.chat || c.address) === v);
     const r = known ? { ...known } : ch === 'email' ? { channel: 'email', name: v.split('@')[0], address: v } : { channel: 'whatsapp', name: v, chat: v };
     if (st.notify.some((x) => (x.chat || x.address) === (r.chat || r.address))) return null;
@@ -251,21 +397,40 @@ async function newJob(o) {
       <label>Tell when finished</label>
       <div class="chips" id="j-who" style="margin-bottom:8px"></div>
       <div class="row" style="margin-bottom:10px">
-        <select id="j-ch"><option value="whatsapp">WhatsApp</option><option value="email">Email</option></select>
-        <input id="j-to" list="j-contacts" placeholder="Start typing a chat or group name, or an email address" style="flex:1" autocomplete="off">
+        <select id="j-ch" aria-label="Tell by"><option value="whatsapp" ${st.ch === 'whatsapp' ? 'selected' : ''}>WhatsApp</option><option value="email" ${st.ch === 'email' ? 'selected' : ''}>Email</option></select>
+        <input id="j-to" list="j-contacts" placeholder="Start typing a chat or group name, or an email address" style="flex:1" autocomplete="off" value="${esc(st.to)}">
         <datalist id="j-contacts">${options('whatsapp')}</datalist>
         <button type="button" class="btn sm" id="j-addwho">Add</button>
       </div>
       <label>Message (blank = the “Copy finished” template)<textarea id="j-msg" rows="3" placeholder="${esc(S.templates.copyDone)}">${esc(o.message || '')}</textarea></label>
       <label class="switch"><input type="checkbox" id="j-auto" ${st.autoSend ? 'checked' : ''}> Send automatically when the copy finishes</label>
+      <div class="card" style="margin:12px 0 0" id="j-preflight" aria-live="polite"></div>
       <div class="dlg-actions"><button class="btn ghost" value="">Cancel</button><button type="button" class="btn primary" id="j-go">Add to queue</button></div>`;
-    const keep = () => { st.dest = $('#j-dest').value; o.name = $('#j-name').value; o.message = $('#j-msg').value; st.autoSend = $('#j-auto').checked; };
+    const keep = () => { st.dest = $('#j-dest').value; o.name = $('#j-name').value; o.message = $('#j-msg').value; st.autoSend = $('#j-auto').checked; st.ch = $('#j-ch').value; st.to = $('#j-to').value; };
     $('#j-files').onclick = async () => { keep(); st.sources.push(...await call('pick', 'files')); draw(); };
     $('#j-folders').onclick = async () => { keep(); st.sources.push(...await call('pick', 'folder')); draw(); };
     $('#j-browse').onclick = async () => { keep(); const [d] = await call('pick', 'dest'); if (d) st.dest = d; draw(); };
     body.querySelectorAll('[data-rmsrc]').forEach((b) => b.onclick = () => { keep(); st.sources.splice(+b.dataset.rmsrc, 1); draw(); });
     drawWho();
-    $('#j-ch').onchange = () => { $('#j-contacts').innerHTML = options($('#j-ch').value); };
+    const preflight = () => {
+      const names = st.sources.map((x) => x.split(/[\\/]/).filter(Boolean).pop()?.toLowerCase());
+      const dupes = [...new Set(names.filter((n, i) => n && names.indexOf(n) !== i))];
+      const dest = $('#j-dest')?.value.trim();
+      const inside = dest && st.sources.some((x) => dest.toLowerCase().startsWith(x.toLowerCase().replace(/[\\/]+$/, '') + '\\') || dest.toLowerCase() === x.toLowerCase());
+      $('#j-preflight').innerHTML = `<b>Before it starts</b><div class="small" style="margin-top:5px">
+        ${st.sources.length} item(s) → ${dest ? `<b>${esc(dest)}</b>` : '<span class="bad-t">no destination chosen</span>'}<br>
+        Tells: ${st.notify.length ? st.notify.map((r) => `${esc(r.name)} (${r.channel})`).join(', ') : 'no one'}${st.notify.length ? ` · ${$('#j-auto').checked ? 'automatically' : 'only when you press Notify'}` : ''}
+        ${dupes.length ? `<br><span class="warn-t">⚠ Same name more than once (${dupes.map(esc).join(', ')}): files may overwrite or skip each other — check the folders.</span>` : ''}
+        ${inside ? '<br><span class="bad-t">⚠ The destination is inside a source folder — the copy would chase itself.</span>' : ''}
+        </div>${st.notify.length ? '<button type="button" class="btn sm ghost" id="j-preview" style="margin-top:7px">Preview the message</button><div class="msg" id="j-preview-text" hidden></div>' : ''}`;
+      if ($('#j-preview')) $('#j-preview').onclick = async () => {
+        const t = await run(() => call('previewJobMessage', { name: $('#j-name').value, dest: $('#j-dest').value, message: $('#j-msg').value, recipient: st.notify[0] }));
+        if (t != null) { $('#j-preview-text').hidden = false; $('#j-preview-text').textContent = t; }
+      };
+    };
+    refreshPreflight = preflight; preflight();
+    for (const id of ['#j-dest', '#j-auto']) $(id).addEventListener('input', preflight);
+    $('#j-ch').onchange = () => { st.ch = $('#j-ch').value; $('#j-contacts').innerHTML = options(st.ch); $('#j-to').placeholder = st.ch === 'email' ? 'Email address' : 'Start typing a chat or group name'; }; if (st.ch === 'email') $('#j-contacts').innerHTML = options('email');
     // Picked from the suggestions: added (and checked) straight away.
     $('#j-to').oninput = (e) => { if (e.inputType === 'insertReplacementText' || !e.inputType) addWho(e.target.value); };
     $('#j-to').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addWho(e.target.value); } };
@@ -294,19 +459,124 @@ async function newJob(o) {
 const OPEN = ['new', 'attention'], PROGRESS = ['copying', 'ready'], DONE = ['replied', 'delivered', 'closed'];
 const RSTATUS = { new: ['New', 'bad'], maybe: ['Maybe', ''], attention: ['Needs attention', 'bad'], copying: ['Copying', 'info'], ready: ['Copied', 'info'], replied: ['Replied', 'ok'], delivered: ['Delivered', 'ok'], closed: ['Closed', ''], dismissed: ['Dismissed', ''] };
 
+const triage = { q: '', sort: 'oldest', channel: 'all', age: 'all' };
+const snoozed = (() => { try { return JSON.parse(localStorage.getItem('snoozed') || '{}'); } catch { return {}; } })();
+const saveSnoozed = () => localStorage.setItem('snoozed', JSON.stringify(snoozed));
+const isSnoozed = (r) => (snoozed[r.id] || 0) > Date.now();
+function nextActionOf(r) {
+  if (r.pendingSend || r.sendState === 'opened-unconfirmed' || r.sendState === 'tap-to-send-pending') return 'Confirm the message was sent';
+  if (r.checklist?.state === 'draft') return 'Check and approve the checklist';
+  if (r.checklist?.items?.some((i) => i.status === 'waiting')) return 'Find the waiting items on a drive';
+  if (r.status === 'maybe') return 'Decide: is this a request?';
+  if (r.matches?.length) return 'Reply with the location or start the copy';
+  return 'No catalogue match — search again or ask for the date / drive number';
+}
 function filteredRequests() {
   const r = S.requests;
-  if (reqFilter === 'open') return r.filter((x) => OPEN.includes(x.status));
-  if (reqFilter === 'maybe') return r.filter((x) => x.status === 'maybe');
-  if (reqFilter === 'progress') return r.filter((x) => PROGRESS.includes(x.status));
-  if (reqFilter === 'done') return r.filter((x) => DONE.includes(x.status));
-  return r;
+  let list = reqFilter === 'open' ? r.filter((x) => OPEN.includes(x.status))
+    : reqFilter === 'maybe' ? r.filter((x) => x.status === 'maybe')
+    : reqFilter === 'progress' ? r.filter((x) => PROGRESS.includes(x.status))
+    : reqFilter === 'done' ? r.filter((x) => DONE.includes(x.status))
+    : [...r];
+  if (reqFilter === 'open') list = list.filter((x) => !isSnoozed(x));
+  const q = triage.q.trim().toLowerCase();
+  if (q) list = list.filter((x) => [x.from?.name, x.from?.address, x.from?.chat, x.subject, x.text, x.analysis?.summary].filter(Boolean).join(' ').toLowerCase().includes(q));
+  if (triage.channel !== 'all') list = list.filter((x) => x.channel === triage.channel);
+  if (triage.age !== 'all') { const ms = { hour: 36e5, day: 864e5, week: 6048e5 }[triage.age]; list = list.filter((x) => Date.now() - x.receivedAt >= ms); }
+  const urgency = (x) => (OPEN.includes(x.status) ? 0 : x.status === 'maybe' ? 1 : 2);
+  return list.sort((a, b) => triage.sort === 'newest' ? b.receivedAt - a.receivedAt
+    : triage.sort === 'urgent' ? urgency(a) - urgency(b) || a.receivedAt - b.receivedAt
+    : a.receivedAt - b.receivedAt);
 }
 
-function renderRequests() {
+
+function renderTriage() {
+  const open = S.requests.filter((x) => OPEN.includes(x.status) && !isSnoozed(x)).sort((a, b) => a.receivedAt - b.receivedAt);
+  const snoozedCount = S.requests.filter((x) => OPEN.includes(x.status) && isSnoozed(x)).length;
+  const next = open[0];
+  $('#r-next').innerHTML = next ? `<div class="next-action"><span>▶ <b>Next action:</b> ${esc(nextActionOf(next))} — <b>${esc(next.from.name)}</b> <span class="muted">(${ago(next.receivedAt)} ago${open.length > 1 ? `, oldest of ${open.length} open` : ''})</span></span><span style="flex:1"></span><button class="btn sm primary" id="r-next-go">Open it</button></div>`
+    : snoozedCount ? `<div class="next-action"><span>All open requests are snoozed (${snoozedCount}).</span></div>` : '';
+  if ($('#r-next-go')) $('#r-next-go').onclick = () => { selReq = next.id; reqFilter = 'open'; renderRequests(); };
+  $('#r-triage').innerHTML = `
+    <input type="search" id="r-search" placeholder="Search sender, subject or words…" value="${esc(triage.q)}" aria-label="Search requests">
+    <label style="margin:0">Sort <select id="r-sort">
+      <option value="oldest" ${triage.sort === 'oldest' ? 'selected' : ''}>Oldest first</option>
+      <option value="urgent" ${triage.sort === 'urgent' ? 'selected' : ''}>Most urgent</option>
+      <option value="newest" ${triage.sort === 'newest' ? 'selected' : ''}>Newest first</option></select></label>
+    <label style="margin:0">Channel <select id="r-channel">
+      ${[['all', 'All'], ['whatsapp', 'WhatsApp'], ['email', 'Email'], ['manual', 'Added by hand']].map(([v, t]) => `<option value="${v}" ${triage.channel === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    <label style="margin:0">Waiting <select id="r-age">
+      ${[['all', 'Any age'], ['hour', 'Over 1 hour'], ['day', 'Over 1 day'], ['week', 'Over 1 week']].map(([v, t]) => `<option value="${v}" ${triage.age === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    ${snoozedCount ? `<span class="badge warn">${snoozedCount} snoozed</span><button class="btn sm ghost" id="r-unsnooze">Unsnooze all</button>` : ''}`;
+  $('#r-search').oninput = (e) => { triage.q = e.target.value; renderRequests(); };
+  $('#r-sort').onchange = (e) => { triage.sort = e.target.value; renderRequests(); };
+  $('#r-channel').onchange = (e) => { triage.channel = e.target.value; renderRequests(); };
+  $('#r-age').onchange = (e) => { triage.age = e.target.value; renderRequests(); };
+  if ($('#r-unsnooze')) $('#r-unsnooze').onclick = () => { for (const k of Object.keys(snoozed)) delete snoozed[k]; saveSnoozed(); renderRequests(); };
+  renderPendingSends();
+  renderIntakeRecovery();
+}
+
+// Pending sends (review 6): shown when the backend reports a send that was only
+// opened on the phone / tap-to-send, or a job notification that did not go.
+// "Try again" uses notifyJob where that is the real path; "Mark sent" needs the
+// backend hook named in the report and never fakes success without it.
+function pendingSends() {
+  const out = [];
+  for (const r of S.requests) {
+    const st = r.pendingSend?.state || r.sendState;
+    if (st && st !== 'sent') out.push({ kind: 'request', id: r.id, to: r.from?.name, state: st, at: r.pendingSend?.at });
+  }
+  for (const j of S.queue?.jobs || []) for (const n of j.notified || []) {
+    if (n.state && n.state !== 'sent') out.push({ kind: 'job', id: j.id, to: n.to, state: n.state, error: n.error });
+    else if (n.ok === false) out.push({ kind: 'job', id: j.id, to: n.to, state: 'failed', error: n.error });
+  }
+  return out;
+}
+const SEND_STATE = { 'opened-unconfirmed': 'Opened on the phone — not confirmed sent', 'tap-to-send-pending': 'Waiting for tap-to-send on the phone', pending: 'Not confirmed sent', failed: 'Message did not go' };
+function renderPendingSends() {
+  const list = pendingSends();
+  $('#r-pending').innerHTML = list.length ? `<div class="pending-send" role="alert"><h2>⚠ Messages not confirmed sent (${list.length})</h2>
+    ${list.map((x, i) => `<div class="row" style="margin-top:6px"><span><b>${esc(x.to || '')}</b> — ${esc(SEND_STATE[x.state] || x.state)}${x.error ? ` <span class="muted">(${esc(x.error)})</span>` : ''}</span><span style="flex:1"></span>
+      <button class="btn sm primary" data-send-retry="${i}">Try again</button>
+      <button class="btn sm" data-send-mark="${i}">Mark sent</button></div>`).join('')}</div>` : '';
+  $$('#r-pending [data-send-retry]').forEach((b) => b.onclick = async () => {
+    const x = list[+b.dataset.sendRetry];
+    if (x.kind === 'job') { const r = await run(() => call('notifyJob', x.id)); if (r) toast(r.map((y) => `${y.to}: ${y.ok ? 'sent' : y.error}`).join('\n'), r.some((y) => !y.ok)); }
+    else await run(() => call('retrySend', x.id), 'Trying again…');
+    refresh();
+  });
+  $$('#r-pending [data-send-mark]').forEach((b) => b.onclick = async () => {
+    const x = list[+b.dataset.sendMark];
+    const ok = await run(() => call('markSendSent', x.kind, x.id, x.to), 'Marked as sent');
+    if (ok === undefined) toast('This version cannot mark it sent yet — check the phone, then use Try again.', true);
+    refresh();
+  });
+}
+
+// Intake recovery (review 11): rendered when the backend exposes discarded /
+// duplicate-suppressed / grouped messages; absent data shows nothing.
+function renderIntakeRecovery() {
+  const items = S.intakeRecovery || S.discardedIntake || [];
+  $('#r-intake').innerHTML = items.length ? `<div class="intake-box"><h2>Recovered intake (${items.length})</h2>
+    <p class="small muted">Messages that were discarded, suppressed as duplicates, or grouped into another request.</p>
+    ${items.map((x, i) => `<div class="row" style="margin-top:6px"><span class="badge warn">${esc(x.reason || x.state || 'held')}</span><span><b>${esc(x.from?.name || x.from || '')}</b> ${esc(String(x.text || '').slice(0, 120))}</span><span style="flex:1"></span>
+      <button class="btn sm" data-intake="restore" data-i="${i}">Restore as request</button>
+      ${x.groupedInto ? `<button class="btn sm ghost" data-intake="split" data-i="${i}">Split out</button>` : ''}</div>`).join('')}</div>` : '';
+  $$('#r-intake [data-intake]').forEach((b) => b.onclick = async () => {
+    const x = items[+b.dataset.i];
+    const ok = await run(() => call(b.dataset.intake === 'split' ? 'splitIntake' : 'restoreIntake', x.id), 'Done');
+    if (ok === undefined) toast('Intake recovery needs backend support in this version.', true);
+    refresh();
+  });
+}
+
+function renderRequests() { return withPreserved(renderRequestsInner); }
+function renderRequestsInner() {
   const counts = { open: S.requests.filter((x) => OPEN.includes(x.status)).length, maybe: S.requests.filter((x) => x.status === 'maybe').length, progress: S.requests.filter((x) => PROGRESS.includes(x.status)).length };
   $('#nav-requests').textContent = counts.open || '';
   $$('#r-tabs button').forEach((b) => { b.classList.toggle('active', b.dataset.f === reqFilter); const n = counts[b.dataset.f]; b.textContent = b.textContent.replace(/ \(\d+\)$/, '') + (n ? ` (${n})` : ''); });
+  renderTriage();
   const list = filteredRequests();
   // Ticked requests (several false alarms at once): only those still listed stay ticked.
   for (const id of [...ticked]) if (!list.some((r) => r.id === id)) ticked.delete(id);
@@ -320,16 +590,22 @@ function renderRequests() {
   $('#r-list').innerHTML = list.map((r) => {
     const [label, cls] = RSTATUS[r.status] || [r.status, ''];
     const old = OPEN.includes(r.status) && Date.now() - r.receivedAt > S.settings.reminders.afterMin * 60000;
-    return `<div class="req ${r.id === selReq ? 'sel' : ''} ${old ? 'old' : ''} ${ticked.has(r.id) ? 'ticked' : ''}" data-id="${r.id}">
-      <div class="who">${r.status === 'dismissed' ? '' : `<input type="checkbox" class="tick" title="Tick to mark several as not a request" ${ticked.has(r.id) ? 'checked' : ''}>`}<span class="ch ${r.channel}">${r.channel === 'whatsapp' ? 'WA' : r.channel === 'email' ? 'MAIL' : 'ADDED'}</span>${esc(r.from.name)}<span class="t">${ago(r.receivedAt)}</span></div>
+    return `<div class="req ${r.id === selReq ? 'sel' : ''} ${old ? 'old' : ''} ${ticked.has(r.id) ? 'ticked' : ''}" data-id="${r.id}" tabindex="0" role="button" aria-pressed="${r.id === selReq}" aria-label="Request from ${esc(r.from.name)}, ${label}, ${ago(r.receivedAt)} ago. Next: ${esc(nextActionOf(r))}">
+      <div class="who">${r.status === 'dismissed' ? '' : `<input type="checkbox" class="tick" title="Tick to mark several as not a request" ${ticked.has(r.id) ? 'checked' : ''}>`}<span class="ch ${r.channel}">${r.channel === 'whatsapp' ? 'WA' : r.channel === 'email' ? 'MAIL' : 'ADDED'}</span>${esc(r.from.name)}<span class="t ${old ? 'age' : ''}" title="${new Date(r.receivedAt).toLocaleString()}">${ago(r.receivedAt)}${old ? ' · waiting' : ''}</span></div>
       <div class="sum">${esc(r.analysis?.summary || r.text)}</div>
-      <div class="row" style="margin-top:6px"><span class="badge ${cls}">${label}</span>${r.matches?.length ? `<span class="badge info">${r.matches.length} match${r.matches.length > 1 ? 'es' : ''}</span>` : '<span class="badge">no match</span>'}${r.images?.length || r.hasMedia ? '<span class="badge">picture</span>' : ''}${r.files?.length ? '<span class="badge">spreadsheet</span>' : ''}</div>
+      <div class="row" style="margin-top:6px"><span class="badge ${cls}">${label}</span>${r.matches?.length ? `<span class="badge info">${r.matches.length} match${r.matches.length > 1 ? 'es' : ''}</span>` : '<span class="badge">no match</span>'}${r.images?.length || r.hasMedia ? '<span class="badge">picture</span>' : ''}${r.files?.length ? '<span class="badge">spreadsheet</span>' : ''}${isSnoozed(r) ? `<span class="badge warn">snoozed until ${new Date(snoozed[r.id]).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>` : ''}</div>
+      ${OPEN.includes(r.status) || r.status === 'maybe' ? `<div class="small" style="margin-top:5px">Next: <b>${esc(nextActionOf(r))}</b></div>` : ''}
     </div>`;
   }).join('') || '<div class="empty">Nothing here</div>';
   renderRequestDetail();
 }
 
 $('#r-tabs').onclick = (e) => { if (e.target.dataset.f) { reqFilter = e.target.dataset.f; renderRequests(); } };
+$('#r-list').onkeydown = (e) => {
+  if (!['Enter', ' '].includes(e.key) || e.target.classList.contains('tick')) return;
+  const id = e.target.closest('.req')?.dataset.id;
+  if (id) { e.preventDefault(); selReq = id; renderRequests(); document.querySelector(`.req[data-id="${id}"]`)?.focus(); }
+};
 $('#r-list').onclick = (e) => {
   const id = e.target.closest('.req')?.dataset.id;
   if (!id) return;
@@ -359,7 +635,7 @@ $('#r-bulk').onclick = (e) => {
 window.api.on('open-request', (id) => { selReq = id; reqFilter = 'all'; go('requests'); });
 window.api.on('go', (p) => go(p));
 
-function matchTable(rows, selectable) {
+function matchTable(rows, selectable, opts = {}) {
   if (!rows.length) return '<div class="empty">No catalogue rows match. Try Find Data with other words, or ask for the date / drive number.</div>';
   // Raw recordings and episodes side by side: the first column says which, and of which series.
   rows = rows.map((r) => ({ ...r, what: r.kind === 'episode' ? `Episode · ${r.series} ${r.episodeNo}` : r.seriesLabel, from: r.kind === 'episode' ? r.rawId : '' }));
@@ -372,14 +648,25 @@ function matchTable(rows, selectable) {
   const cells = (r) => showCells ? r.cells : [...has.map((c) => r[c]), ...locs.map((l) => (r.locations || []).find((x) => x.label === l)?.value || '—')];
   const disk = (r) => {
     const f = r.found || [];
-    if (!f.length) return '<span class="muted">—</span>';
+    if (!f.length) return '<span class="muted">Not on a connected drive</span>';
     const best = f[0];
-    const where = best.offline ? `Tape ${best.tape} · not loaded` : best.tape ? `${best.root.replace(/[\\/]+$/, '')} · tape ${best.tape}` : best.root.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
-    return `<span class="badge ${best.offline ? 'info' : best.exact ? 'ok' : 'warn'}" title="${esc(f.map((x) => x.path).join('\n'))}">${esc(where)}${best.exact ? '' : ' · check'}${best.isFile ? ' · file' : ''}</span>`;
+    const sub = [best.exact ? '' : 'date differs — check', best.isFile ? 'single file' : 'folder',
+      f.length > 1 ? `also on ${f.length - 1} other drive${f.length > 2 ? 's' : ''}` : ''].filter(Boolean).join(' · ');
+    return driveLabelHtml({ path: best.path, tape: best.tape, offline: best.offline, sub }, true)
+      + `<div class="prov" title="${esc(f.map((x) => x.path).join('\n'))}">${esc(best.path)}</div>`;
   };
   const anyDisk = rows.some((r) => r.found);
-  return `<div class="reswrap"><table class="res"><thead><tr>${selectable ? '<th></th>' : ''}${anyDisk ? '<th>On disk</th>' : ''}${head.map((h) => `<th>${esc(h)}</th>`).join('')}<th>Why</th></tr></thead><tbody>
-    ${rows.map((r, i) => `<tr>${selectable ? `<td><input type="checkbox" data-row="${i}" ${i === 0 ? 'checked' : ''}></td>` : ''}${anyDisk ? `<td class="nw">${disk(r)}</td>` : ''}${cells(r).map((c, k) => `<td${!showCells && ['id', 'from', 'folder', 'date'].includes(has[k]) ? ' class="nw"' : ''}>${esc(c)}</td>`).join('')}<td class="score">${esc(r.why.join(' ')) || 'words'}<br>row ${r.row}</td></tr>`).join('')}
+  const cellHtml = (r, c, k) => {
+    const isLoc = !showCells && k >= has.length;
+    if (isLoc) return c === '—' ? '<td class="loc-empty" title="Not backed up here yet">—</td>' : `<td class="loc-val" title="${esc(head[k])}: ${esc(c)}">${esc(c)}</td>`;
+    return `<td${!showCells && ['id', 'from', 'folder', 'date'].includes(has[k]) ? ' class="nw"' : ''}>${esc(c)}</td>`;
+  };
+  const actions = (r, i) => opts.actions ? `<td class="nw"><div class="row" style="gap:4px">
+      <button class="btn sm primary" data-find-act="copy" data-i="${i}">Copy…</button>
+      ${selReq ? `<button class="btn sm" data-find-act="add" data-i="${i}" title="Add to the selected request's checklist">+ Checklist</button>` : ''}
+      <button class="btn sm ghost" data-find-act="loc" data-i="${i}" title="Copy the location as text">Copy location</button></div></td>` : '';
+  return `<div class="reswrap"${opts.tall ? ' style="max-height:none"' : ''}><table class="res"><thead><tr>${selectable ? '<th><span class="sr-only">Select</span></th>' : ''}${anyDisk ? '<th>Drive / tape</th>' : ''}${head.map((h) => `<th>${esc(h)}</th>`).join('')}<th>Match</th>${opts.actions ? '<th>Actions</th>' : ''}</tr></thead><tbody>
+    ${rows.map((r, i) => { const [cls, label] = confidenceOf(r); return `<tr>${selectable ? `<td><input type="checkbox" data-row="${i}" aria-label="Select match ${i + 1}: ${esc(r.title || r.id || '')}" ${i === 0 ? 'checked' : ''}></td>` : ''}${anyDisk ? `<td class="drive-cell">${disk(r)}</td>` : ''}${cells(r).map((c, k) => cellHtml(r, c, k)).join('')}<td><span class="conf ${cls}">${label}</span><div class="why">${esc(whyText(r))}</div><div class="prov" title="Catalogue provenance">${esc([r.file, r.sheet, r.row ? `row ${r.row}` : ''].filter(Boolean).join(' · '))}</div></td>${actions(r, i)}</tr>`; }).join('')}
   </tbody></table></div>`;
 }
 
@@ -395,11 +682,12 @@ function renderRequestDetail() {
   const clCount = cl ? (cl.state === 'draft' ? `draft · ${cl.items.length}` : `${cl.items.filter((i) => i.status === 'done').length} of ${cl.items.length} done`) : '';
   d.innerHTML = `
     <div class="title-row"><h2 style="margin:0">${esc(r.from.name)} <span class="ch ${r.channel}">${r.channel}</span></h2><span class="badge ${cls}">${label}</span></div>
+    <div class="small" style="margin:4px 0">Next: <b>${esc(nextActionOf(r))}</b></div>
     <div class="small">${new Date(r.receivedAt).toLocaleString()}${r.from.address ? ' · ' + esc(r.from.address) : ''}${r.from.chat && r.from.chat !== r.from.name ? ' · chat ' + esc(r.from.chat) : ''}</div>
     <div class="msg">${esc(r.text)}</div>
     ${r.images?.length ? `<div class="thumbs">${r.images.map((p) => `<img src="${fileUrl(p)}" data-open="${esc(p)}">`).join('')}</div>` : ''}
     ${Object.values(r.ocr || {}).some(Boolean) ? `<details class="small" style="margin:4px 0 8px"><summary>Words read from the picture</summary><div class="msg">${esc(Object.values(r.ocr).filter(Boolean).join('\n'))}</div></details>` : ''}
-    <div class="chips" style="margin-bottom:8px">${(r.files || []).map((f) => { const s = r.sheets?.[f]; return `<span class="chip sheet" data-open="${esc(f)}" title="Open the spreadsheet">📊 ${esc(baseName(f))}${s ? ` · ${s.error ? 'could not be read' : `${s.rows} row${s.rows === 1 ? '' : 's'}`}` : ''}</span>`; }).join('')}<button class="btn sm ghost" id="rd-sheet" title="Or drop a spreadsheet on this request">+ Spreadsheet</button></div>
+    <div class="chips" style="margin-bottom:8px">${(r.files || []).map((f) => { const s = r.sheets?.[f]; return `<button type="button" class="chip sheet" data-open="${esc(f)}" title="Open the spreadsheet">📊 ${esc(baseName(f))}${s ? ` · ${s.error ? 'could not be read' : `${s.rows} row${s.rows === 1 ? '' : 's'}`}` : ''}</button>`; }).join('')}<button class="btn sm ghost" id="rd-sheet" title="Or drop a spreadsheet on this request">+ Spreadsheet</button></div>
     ${Object.values(r.sheets || {}).some((s) => s.text) ? `<details class="small" style="margin:4px 0 8px"><summary>Rows read from the spreadsheet</summary><div class="msg">${esc(Object.values(r.sheets).map((s) => s.text).filter(Boolean).join('\n\n'))}</div></details>` : ''}
     ${r.hasMedia && !r.images?.length ? '<p class="small">This message had a picture. Open the chat in the WhatsApp window and use <b>From open WhatsApp chat</b> to bring it in.</p>' : ''}
     <div class="chips" style="margin-bottom:8px">
@@ -428,6 +716,7 @@ function renderRequestDetail() {
       <span style="flex:1"></span>
       ${r.status === 'maybe' ? '<button class="btn" id="rd-isreq">It is a request</button>' : ''}
       <button class="btn ghost" id="rd-close">${OPEN.includes(r.status) || r.status === 'maybe' ? 'Mark done' : 'Reopen'}</button>
+      ${isSnoozed(r) ? '<button class="btn ghost" id="rd-unsnooze">Unsnooze</button>' : OPEN.includes(r.status) ? '<button class="btn ghost" id="rd-snooze" title="Hide from Open until later (this computer only)">Snooze 1h</button>' : ''}
       <button class="btn ghost danger" id="rd-del">Delete</button>
     </div>
     <div class="history">${r.history.map((h) => `<div>${new Date(h.at).toLocaleString()} — ${esc(h.text)}</div>`).join('')}</div>`;
@@ -446,6 +735,8 @@ function renderRequestDetail() {
   $('#rd-re').onclick = () => run(() => call('reanalyse', r.id), 'Read again');
   if ($('#rd-isreq')) $('#rd-isreq').onclick = () => call('setRequest', r.id, { status: 'new' });
   $('#rd-close').onclick = () => call('setRequest', r.id, { status: OPEN.includes(r.status) || r.status === 'maybe' ? 'closed' : 'new' });
+  if ($('#rd-snooze')) $('#rd-snooze').onclick = () => { snoozed[r.id] = Date.now() + 36e5; saveSnoozed(); toast('Snoozed for 1 hour'); renderRequests(); };
+  if ($('#rd-unsnooze')) $('#rd-unsnooze').onclick = () => { delete snoozed[r.id]; saveSnoozed(); renderRequests(); };
   $('#rd-del').onclick = () => confirm('Delete this request?') && call('deleteRequest', r.id);
   $('#rd-locate').onclick = async () => {
     const rows = selected();
@@ -485,27 +776,29 @@ function checklistHtml(r) {
   if (!c) return `<div class="cl"><div class="cl-head"><b>Checklist</b><span class="muted small">none yet</span><button class="btn sm" id="cl-make">Make from the message</button></div>${add}</div>`;
   const draft = c.state === 'draft';
   const n = c.items.filter((i) => i.status === 'done').length;
-  const where = (i) => i.kind === 'todo' ? '' : i.sources?.length ? `From <b>${esc(i.where || i.sources[0])}</b>` : ['draft', 'waiting'].includes(i.status) ? '<span class="cl-bad">Nothing to copy from yet</span>' : '';
-  const acts = (i) => draft ? '<button class="btn sm ghost" data-a="remove" title="Take off the list">✕</button>'
+  const where = (i) => i.kind === 'todo' ? '' : i.sources?.length
+    ? `<div class="from-line"><span class="from-word">Copy from</span>${driveLabelHtml({ where: i.where, path: i.sources[0] })}</div><div class="prov" title="${esc(i.sources.join('\n'))}">${esc(i.sources[0])}</div>`
+    : ['draft', 'waiting'].includes(i.status) ? `<div class="from-line"><span class="from-word">Copy from</span><span class="cl-bad"><b>Nothing yet</b> — find it on a drive or link a folder</span></div>${i.where ? driveLabelHtml({ where: i.where, offline: /^Tape /.test(i.where), sub: 'catalogue says it is here' }) : ''}` : '';
+  const acts = (i) => draft ? '<button class="btn sm ghost" data-a="remove" aria-label="Remove job from queue" title="Take off the list">✕</button>'
     : i.status === 'copying' ? '<span class="small muted">in the queue</span>'
     : ['done', 'unavailable'].includes(i.status) ? '<button class="btn sm ghost" data-a="reopen">Undo</button>'
     : `${i.kind === 'todo' ? '<button class="btn sm" data-a="done">Done</button>' : '<button class="btn sm" data-a="copy">Copy again</button>'}<button class="btn sm ghost" data-a="unavailable">Can’t do…</button>`;
   const open = (i) => i.kind === 'copy' && !['done', 'copying', 'unavailable'].includes(i.status);
   // Every place the drive search found it by name: the same recording can be on several drives.
-  const hits = (i) => !open(i) || !i.hits?.length ? '' : `<div class="cl-hits"><div class="small muted">Found on the drives (${i.hits.length}):</div>${i.hits.map((h, k) => `<div class="cl-hit">
-      <span title="${esc(h.path)}"><b>${esc(h.where)}</b> · ${esc(h.path.split(/[\\/]/).slice(-2).join('/'))}${h.isFile ? ` · ${bytes(h.size)}` : ' · folder'}${h.exact ? '' : ' <span class="warn-t">· date not in the name: check</span>'}</span>
-      <button class="btn sm" data-hit="${k}">Use this</button></div>`).join('')}</div>`;
+  const hits = (i) => !open(i) || !i.hits?.length ? '' : `<div class="cl-hits"><div class="small muted">Found on these drives (${i.hits.length}) — pick the one to copy from:</div>${i.hits.map((h, k) => `<div class="cl-hit">
+      <span>${driveLabelHtml({ where: h.where, path: h.path, sub: h.isFile ? `single file · ${bytes(h.size)}` : 'folder' })}${h.exact ? '' : '<div class="warn-t small">⚠ Date not in the name — check this is the right one</div>'}<div class="hit-path" title="${esc(h.path)}">${esc(h.path)}</div></span>
+      <button class="btn sm primary" data-hit="${k}">Use this drive</button></div>`).join('')}</div>`;
   const find = (i) => !open(i) ? '' : `<div class="row cl-find">
       <button class="btn sm ghost" data-a="find" ${c.searching ? 'disabled' : ''} title="Plugged-in hard drives only, not NAS shares">${i.searchedAt ? 'Search hard drives again' : 'Find on hard drives'}</button>
       ${nasDrives().length ? `<button class="btn sm ghost" data-a="nas" ${c.searching ? 'disabled' : ''} title="Choose a NAS share, or all connected drives">Search a NAS…</button>` : ''}
       <button class="btn sm ghost" data-a="link" title="Pick the file or folder yourself, from any drive or share">Link file…</button></div>`;
   const rows = c.items.map((i) => `<div class="cl-item ${draft ? '' : i.status}" data-item="${esc(i.id)}">
-      <span class="cl-ic" title="${esc(ISTATUS[i.status]?.[1] || '')}">${draft ? (i.kind === 'todo' ? '☐' : '⧉') : ISTATUS[i.status]?.[0] || ''}</span>
+      <span class="cl-ic" role="img" aria-label="${esc(draft ? 'Draft item' : ISTATUS[i.status]?.[1] || i.status)}" title="${esc(ISTATUS[i.status]?.[1] || '')}">${draft ? (i.kind === 'todo' ? '☐' : '⧉') : ISTATUS[i.status]?.[0] || ''}</span>
       <div class="cl-main">
-        <div>${esc(i.title)}${i.kind === 'todo' ? ' <span class="badge">to-do</span>' : ''}</div>
+        <div class="cl-title">${esc(i.title)}${i.kind === 'todo' ? ' <span class="badge">to-do</span>' : ''}</div>
         ${i.ask && i.ask !== i.title ? `<div class="small muted">Asked: ${esc(i.ask)}</div>` : ''}
         ${draft && i.candidates?.length > 1 ? `<select class="cl-pick" title="Other catalogue rows for this item">${i.candidates.map((m, k) => `<option value="${k}" ${m.title === i.title ? 'selected' : ''}>${esc(m.title)}</option>`).join('')}</select>` : ''}
-        <div class="small">${where(i)}${i.backups ? ` <span class="muted">· ${esc(i.backups)}</span>` : ''}${i.note ? ` · ${esc(i.note)}` : ''}</div>
+        ${where(i)}${backupChipsHtml(i.backups)}${i.note ? `<div class="small" style="margin-top:5px">${esc(i.note)}</div>` : ''}
         ${hits(i)}${find(i)}
       </div>
       <div class="cl-act">${acts(i)}</div>
@@ -619,7 +912,7 @@ async function replyDialog(r, text) {
     <h2>Reply to ${esc(r.from.name)}</h2>
     ${recipient ? `<p class="muted">Sends on ${recipient.channel === 'whatsapp' ? `WhatsApp to “${esc(recipient.chat)}”` : `email to ${esc(recipient.address)}, in the same thread`}.</p>`
       : `<div class="row" style="margin-bottom:10px"><select id="rp-ch"><option value="whatsapp">WhatsApp</option><option value="email">Email</option></select><input id="rp-to" placeholder="Chat name or email address" style="flex:1"></div>`}
-    <textarea id="rp-text" rows="8">${esc(text)}</textarea>
+    <label class="sr-only" for="rp-text">Reply text</label><textarea id="rp-text" rows="8">${esc(text)}</textarea>
     <div class="dlg-actions"><button class="btn ghost" value="">Cancel</button><button type="button" class="btn primary" id="rp-send">Send</button></div>`;
   dlg.onclose = null;
   dlg.showModal();
@@ -627,7 +920,8 @@ async function replyDialog(r, text) {
     let to = null;
     if (!recipient) {
       const v = $('#rp-to').value.trim(); const ch = $('#rp-ch').value;
-      if (!v) return toast('Who should get it?', true);
+      if (!v) return fieldError($('#rp-to'), ch === 'email' ? 'Type the email address.' : 'Type the WhatsApp chat name.');
+      if (ch === 'email' && !validEmail(v)) return fieldError($('#rp-to'), 'That does not look like an email address.');
       to = ch === 'email' ? { channel: 'email', name: v, address: v } : { channel: 'whatsapp', name: v, chat: v };
     }
     $('#rp-send').disabled = true; $('#rp-send').textContent = 'Sending…';
@@ -637,18 +931,19 @@ async function replyDialog(r, text) {
 }
 
 function newRequest({ text = '', images = [], files = [] } = {}) {
-  const st = { images, files };
+  const st = { images, files, name: '', ch: 'manual', addr: '' };
   const draw = () => {
     $('#dlg-body').innerHTML = `
       <h2>Add a request</h2>
       <p class="muted">Paste the message or a screenshot (Ctrl+V), or drop pictures or a spreadsheet here.</p>
-      <div class="grid2"><label>From<input id="nr-name" placeholder="Name"></label>
-        <label>Reply on<div class="row"><select id="nr-ch"><option value="manual">Nowhere (I will answer)</option><option value="whatsapp">WhatsApp</option><option value="email">Email</option></select><input id="nr-addr" placeholder="chat name / email" style="flex:1"></div></label></div>
+      <div class="grid2"><label>From<input id="nr-name" placeholder="Name" value="${esc(st.name)}"></label>
+        <label>Reply on<div class="row"><select id="nr-ch">${[['manual', 'Nowhere (I will answer)'], ['whatsapp', 'WhatsApp'], ['email', 'Email']].map(([v, t]) => `<option value="${v}" ${st.ch === v ? 'selected' : ''}>${t}</option>`).join('')}</select><input id="nr-addr" placeholder="chat name / email" style="flex:1" value="${esc(st.addr)}" ${st.ch === 'manual' ? 'disabled' : ''}></div></label></div>
       <textarea id="nr-text" rows="6" placeholder="e.g. Need the Guru Purnima satsang from Vadodara, July">${esc(text)}</textarea>
       <div class="thumbs" style="margin-top:8px">${st.images.map((s) => `<img src="${s}">`).join('')}</div>
       <div class="chips" style="margin-top:8px">${st.files.map((f, i) => `<span class="chip">📊 ${esc(baseName(f))}<button type="button" data-rmfile="${i}">✕</button></span>`).join('')}<button type="button" class="btn sm" id="nr-sheet">+ Spreadsheet</button></div>
       <div class="dlg-actions"><button class="btn ghost" value="">Cancel</button><button type="button" class="btn primary" id="nr-go">Add and search</button></div>`;
-    const keep = () => { text = $('#nr-text').value; };
+    const keep = () => { text = $('#nr-text').value; st.name = $('#nr-name').value; st.ch = $('#nr-ch').value; st.addr = $('#nr-addr').value; };
+    $('#nr-ch').onchange = () => { keep(); draw(); $('#nr-addr').focus(); };
     $('#nr-sheet').onclick = async () => { keep(); st.files.push(...await call('pick', 'sheet')); draw(); };
     $$('[data-rmfile]').forEach((b) => b.onclick = () => { keep(); st.files.splice(+b.dataset.rmfile, 1); draw(); });
     $('#nr-text').onpaste = async (e) => {
@@ -657,6 +952,9 @@ function newRequest({ text = '', images = [], files = [] } = {}) {
     };
     $('#nr-go').onclick = async () => {
       const ch = $('#nr-ch').value, addr = $('#nr-addr').value.trim(), name = $('#nr-name').value.trim() || addr || 'Manual';
+      if (ch === 'whatsapp' && !addr) return fieldError($('#nr-addr'), 'Type the WhatsApp chat name, or choose “Nowhere”.');
+      if (ch === 'email' && !validEmail(addr)) return fieldError($('#nr-addr'), 'Type a valid email address, or choose “Nowhere”.');
+      if (!$('#nr-text').value.trim() && !st.images.length && !st.files.length) return fieldError($('#nr-text'), 'Paste the request, a screenshot, or a spreadsheet first.');
       const from = { channel: ch, name, chat: ch === 'whatsapp' ? addr || name : undefined, address: ch === 'email' ? addr : undefined };
       $('#nr-go').disabled = true; $('#nr-go').textContent = 'Reading…';
       const req = await run(() => call('addManualRequest', { text: $('#nr-text').value, images: st.images, files: st.files, from }));
@@ -683,7 +981,8 @@ document.addEventListener('paste', async (e) => {
 });
 
 // ---------------------------------------------------------------- find
-function renderFind() {
+function renderFind() { return withPreserved(renderFindInner); }
+function renderFindInner() {
   const c = S.catalog;
   const age = c.importedAt ? Math.floor((Date.now() - c.importedAt) / 86400000) : null;
   $('#f-stats').innerHTML = c.importedAt
@@ -693,18 +992,24 @@ function renderFind() {
     : '<div class="muted">No catalogue yet. Export the archive database to Excel and import it here (refresh it every few months).</div>';
   const dr = S.status.drives || {};
   const drv = (dr.drives || []).map((d) => {
-    const name = `${esc(d.root.replace(/[\\/]+$/, ''))}${d.label ? ' ' + esc(d.label) : ''}`;
-    if (d.tape && d.status !== 'tape-scanned') return `<span class="chip" title="Tapes are never read on their own. Wait until the drive light is steady.">⏸ ${name} · LTO tape, waiting<button class="btn sm primary" data-tape="${esc(d.root)}">Tape ready — scan</button></span>`;
-    if (d.status === 'not-ready') return `<span class="chip" title="Windows got no answer from this drive (a tape may still be loading).">⏳ ${name} · not answering<button class="btn sm" data-tape="${esc(d.root)}">Ready — scan</button></span>`;
-    if (d.network) return `<span class="chip" title="NAS shares are not scanned. Search one from a request's checklist (Search a NAS…).">🗄 ${name} · NAS, searched when you choose it</span>`;
-    return `<span class="chip">${d.tape ? '📼' : '💽'} ${name} · ${d.recordings} recordings${d.episodes ? `, ${d.episodes} episodes` : ''}</span>`;
-  }).join(' ');
+    const label = driveLabelHtml({ where: d.label || d.root, path: d.root, tape: d.tape ? d.label || d.root : '', network: d.network });
+    let meta;
+    if (d.tape && d.status !== 'tape-scanned') meta = `<span>⏸ LTO tape, waiting — tapes are never read on their own. Wait until the drive light is steady.</span><button class="btn sm primary" data-tape="${esc(d.root)}">Tape ready — scan</button>`;
+    else if (d.status === 'not-ready') meta = `<span>⏳ Not answering (a tape may still be loading)</span><button class="btn sm" data-tape="${esc(d.root)}">Ready — scan</button>`;
+    else if (d.network) meta = `<span>NAS share — searched only when you choose it from a request's checklist</span>`;
+    else meta = `<span><b>${d.recordings}</b> recordings${d.episodes ? ` · <b>${d.episodes}</b> episodes` : ''} known</span>`;
+    return `<div class="drive-card">${label}<div class="dc-meta">${meta}</div></div>`;
+  }).join('');
   const loaded = new Set((dr.drives || []).filter((d) => d.tape).map((d) => d.label));
   const away = (dr.tapes || []).filter((t) => !loaded.has(t.label));
   $('#f-stats').innerHTML += `<div style="margin-top:12px"><div class="row" style="justify-content:space-between"><div class="small"><b>${dr.recordings || 0}</b> recordings and <b>${dr.episodes || 0}</b> episodes known on drives and tapes. Disks are scanned when plugged in; <b>LTO tapes only when you press Tape ready</b> (drive light steady).</div>
-    <div class="row">${(S.settings.locate.extraRoots || []).map((p) => `<span class="chip">${esc(p)}<button data-rmroot="${esc(p)}">✕</button></span>`).join('')}<button class="btn sm" id="f-addroot">+ Folder</button><button class="btn sm" id="f-rescan" title="Rescans disks; tapes are left alone">Rescan disks</button></div></div>
-    <div class="chips" style="margin-top:8px">${drv || '<span class="muted small">No drives connected</span>'}</div>
-    ${away.length ? `<div class="small" style="margin-top:8px">Remembered tapes (not in the drive): ${away.map((t) => `<span class="chip">📼 ${esc(t.label)} · ${t.recordings + t.episodes} items · ${new Date(t.scannedAt).toLocaleDateString()}<button data-forget="${esc(t.label)}" title="Forget this tape">✕</button></span>`).join(' ')}</div>` : ''}</div>`;
+    <div class="row">${(S.settings.locate.extraRoots || []).map((p) => `<span class="chip">${esc(p)}<button data-rmroot="${esc(p)}" aria-label="Stop scanning ${esc(p)}">✕</button></span>`).join('')}<button class="btn sm" id="f-addroot">+ Folder</button><button class="btn sm" id="f-rescan" title="Rescans disks; tapes are left alone">Rescan disks</button>${catalogRollback ? '<button class="btn sm" id="f-rollback">Undo last import</button>' : ''}</div></div>
+    <div class="drive-cards">${drv || '<span class="muted small">No drives connected</span>'}</div>
+    ${away.length ? `<div style="margin-top:12px"><div class="small muted">Remembered tapes (not in the drive now):</div><div class="drive-cards">${away.map((t) => `<div class="drive-card">${driveLabelHtml({ tape: t.label, offline: true })}<div class="dc-meta"><span><b>${t.recordings + t.episodes}</b> items · scanned ${new Date(t.scannedAt).toLocaleDateString()}</span><button class="btn sm ghost" data-forget="${esc(t.label)}" title="Forget this tape">Forget</button></div></div>`).join('')}</div></div>` : ''}</div>`;
+  if ($('#f-rollback')) $('#f-rollback').onclick = () => run(async () => {
+    await call('rollbackCatalogImport');
+    catalogRollback = false; await refresh(); toast('Previous catalogue restored');
+  });
   $('#f-rescan').onclick = () => run(async () => { const n = await call('rescanDrives'); await refresh(); toast(`${n} recordings known`); doFind(); });
   $('#f-addroot').onclick = () => run(async () => { await call('addDriveRoot'); await refresh(); doFind(); });
   $$('[data-rmroot]').forEach((b) => b.onclick = () => run(async () => { await call('removeDriveRoot', b.dataset.rmroot); await refresh(); }));
@@ -716,18 +1021,86 @@ function renderFind() {
   $$('[data-forget]').forEach((b) => b.onclick = () => confirm(`Forget what tape ${b.dataset.forget} holds?`) && run(async () => { await call('forgetTape', b.dataset.forget); await refresh(); }));
 }
 let findTimer;
+let findRows = [], findQuery = '', catalogRollback = false;
 $('#f-q').oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(doFind, 180); };
+const FIND_FILTERS = [['all', 'All results'], ['disk', 'On a connected drive'], ['tape', 'On tape'], ['missing', 'Not found on a drive'], ['strong', 'Exact / very likely only']];
+function drawFind() {
+  const filter = $('#f-filter')?.value || 'all';
+  const rows = findRows.filter((r) => filter === 'all' ? true
+    : filter === 'disk' ? (r.found || []).some((f) => !f.offline)
+    : filter === 'tape' ? (r.found || []).some((f) => f.tape || f.offline)
+    : filter === 'missing' ? !(r.found || []).length
+    : confidenceOf(r)[0] === 'strong');
+  const capped = findRows.length >= 200;
+  $('#f-results').innerHTML = `<div class="find-bar"><span class="count">${capped ? '200+ results' : `${findRows.length} result${findRows.length === 1 ? '' : 's'}`}</span>
+    ${capped ? '<span class="badge warn">Showing the best 200 — add words (date, place, drive number) to narrow it down</span>' : ''}
+    <label style="margin:0">Show <select id="f-filter">${FIND_FILTERS.map(([v, t]) => `<option value="${v}" ${v === filter ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    ${filter !== 'all' ? `<span class="small muted">${rows.length} of ${findRows.length} shown</span>` : ''}</div>`
+    + (rows.length ? matchTable(rows, false, { actions: true, tall: true }) : '<div class="empty">Nothing in this filter. Try “All results”.</div>');
+  announce(capped ? '200 or more results. Showing the best 200.' : `${findRows.length} results`);
+  $('#f-filter').onchange = drawFind;
+  $$('#f-results [data-find-act]').forEach((btn) => btn.onclick = () => findAction(btn.dataset.findAct, rows[+btn.dataset.i]));
+}
+async function findAction(act, r) {
+  if (!r) return;
+  const f = (r.found || [])[0];
+  if (act === 'copy') {
+    if (f?.offline) return toast(`Load tape ${f.tape} first, press Tape ready above, then Copy again.`, true);
+    const sources = f ? [f.session || f.path] : r.path && await call('exists', r.path) ? [r.path] : [];
+    if (!sources.length) return toast('Not on a connected drive. Plug in the drive shown, or add the folder by hand in New copy.', true);
+    if (f && !f.exact) toast('Number found but the date on disk differs — check before copying.', true);
+    return newJob({ sources, name: r.kind === 'episode' ? `${r.series} ${r.episodeNo}` : [r.id, r.title].filter(Boolean).join(' ') });
+  }
+  if (act === 'add') {
+    if (!selReq) return toast('Select a request first', true);
+    return run(() => call('addChecklistItem', selReq, { row: r }), 'Added to the checklist');
+  }
+  if (act === 'loc') {
+    const locs = (r.locations || []).map((l) => `${l.label.replace(/\s*backup$/i, '')}: ${l.value}`).join(' · ');
+    const text = [r.id, r.title || r.event, r.date, locs, f ? f.path : ''].filter(Boolean).join(' · ');
+    try { await navigator.clipboard.writeText(text); toast('Location copied'); }
+    catch { toast(text); }
+  }
+}
 async function doFind() {
   const q = $('#f-q').value.trim();
-  if (!q) { $('#f-results').innerHTML = ''; return; }
+  if (!q) { findRows = []; $('#f-results').innerHTML = ''; return; }
+  findQuery = q;
   const rows = await call('search', q);
-  $('#f-results').innerHTML = `<div class="small">${rows.length} result${rows.length === 1 ? '' : 's'}</div>` + matchTable(rows, false).replace('max-height: 360px', '');
+  if (findQuery !== q) return; // a newer search superseded this one
+  findRows = rows;
+  drawFind();
 }
+// Catalogue import: preview first when the backend offers it; otherwise say
+// plainly that it replaces, and offer rollback only if the backend supports it.
 $('#f-import').onclick = async () => {
   const files = await call('pick', 'excel');
   if (!files.length) return;
-  const s = await run(() => call('importCatalog', files));
-  if (s) { toast(`Imported ${s.rows} rows`); await refresh(); }
+  let preview = null, previewErr = '';
+  try { preview = await call('previewCatalogImport', files); }
+  catch (e) { previewErr = String(e.message || e); }
+  const c = S.catalog;
+  const names = files.map((f) => f.split(/[\\/]/).pop()).join(', ');
+  const detail = preview
+    ? `<p>${esc(preview.summary || `${preview.rows ?? '?'} rows in ${(preview.sheets || []).length} sheet(s)`)}${preview.sheets ? `<br>${preview.sheets.map((sh) => `${esc(sh.sheet || sh.name)}: ${sh.rows ?? '?'} rows${sh.roles ? ` · ${Object.entries(sh.roles).filter(([, v]) => v != null).map(([k, v]) => `${k} = “${esc((sh.headers || [])[v] ?? v)}”`).join(', ')}` : ''}`).join('<br>')}` : ''}</p>`
+    : `<p class="muted">No preview is available from this version, so the rows and column mapping cannot be checked before importing.</p>`;
+  $('#dlg-body').innerHTML = `<h2>Import catalogue?</h2>
+    <p><b>${esc(names)}</b> will replace the current catalogue${c.importedAt ? ` (${c.rows.toLocaleString()} rows from ${c.files.map(esc).join(', ')}, imported ${new Date(c.importedAt).toLocaleDateString()})` : ' (none imported yet)'}.</p>
+    ${detail}
+    <p class="muted small">Open requests are re-matched against the new catalogue.${preview ? '' : ' If this is the wrong file, re-import the previous one to go back.'}</p>
+    <div class="dlg-actions"><button class="btn ghost" value="">Cancel</button><button type="button" class="btn primary" id="f-import-go">Replace catalogue</button></div>`;
+  dlg.onclose = null;
+  if (!dlg.open) dlg.showModal();
+  $('#f-import-go').onclick = async () => {
+    $('#f-import-go').disabled = true;
+    const st = await run(() => call('importCatalog', files));
+    if (!st) { $('#f-import-go').disabled = false; return; }
+    dlg.close();
+    // Rollback hook: shown only when the backend confirms it kept a copy.
+    catalogRollback = !!(st.rollbackAvailable || preview?.rollbackAvailable);
+    toast(`Imported ${st.rows} rows${catalogRollback ? ' — Undo last import is on the Find page' : ''}`);
+    await refresh(); doFind();
+  };
 };
 
 // ---------------------------------------------------------------- channels
@@ -904,7 +1277,8 @@ function renderActivity() {
 }
 
 // ---------------------------------------------------------------- wiring
-function render() {
+function render() { return withPreserved(renderInner); }
+function renderInner() {
   if (!S) return;
   renderQueue();
   renderRequests();

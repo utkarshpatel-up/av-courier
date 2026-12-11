@@ -12,7 +12,7 @@
       <div class="logo">AC</div>
       <div><div class="brand-name">AV Courier</div><div class="brand-sub">Copy · Find · Tell</div></div>
     </div>
-    <nav id="nav">
+    <nav id="nav" aria-label="Main">
       <button class="nav" data-page="queue">Copy Queue <span class="pill" id="nav-queue"></span></button>
       <button class="nav" data-page="requests">Requests <span class="pill hot" id="nav-requests"></span></button>
       <button class="nav" data-page="find">Find Data</button>
@@ -23,7 +23,7 @@
     <div class="sidebar-foot" id="foot"></div>
   </aside>
 
-  <main>
+  <main id="main">
     <!-- ============================================================ QUEUE -->
     <section class="page" id="page-queue">
       <div class="title-row">
@@ -56,6 +56,10 @@
         <button data-f="done">Done</button>
         <button data-f="all">All</button>
       </div>
+      <div id="r-next"></div>
+      <div class="triage" id="r-triage" role="search"></div>
+      <div id="r-pending"></div>
+      <div id="r-intake"></div>
       <div class="row" id="r-bulk" style="display:none;margin-bottom:8px"></div>
       <div class="split">
         <div class="list" id="r-list"></div>
@@ -70,7 +74,7 @@
         <button class="btn" id="f-import">Import catalogue (Excel)</button>
       </div>
       <div class="card" id="f-stats"></div>
-      <input class="search" id="f-q" placeholder="Drive or tape number, event, place, date… e.g. “janmashtami ahmedabad 16 aug”, “HDD 123”, “LTO 45”" autofocus>
+      <label class="sr-only" for="f-q">Search the catalogue</label><input class="search" id="f-q" type="search" placeholder="Drive or tape number, event, place, date… e.g. “janmashtami ahmedabad 16 aug”, “HDD 123”, “LTO 45”" autofocus>
       <div id="f-results"></div>
     </section>
 
@@ -224,7 +228,7 @@
   </main>
 
   <dialog id="dlg"><form method="dialog" id="dlg-body"></form></dialog>
-  <div id="toast"></div>
+  <div id="toast" aria-live="polite"></div><div class="sr-only" id="live" aria-live="polite" role="status"></div>
   <script src="app.js"></script>
 </body>
 </html>
