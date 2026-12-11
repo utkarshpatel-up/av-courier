@@ -105,6 +105,27 @@ async function run(fn, okText) {
   catch (e) { toast(String(e.message || e).replace(/^Error invoking remote method 'call': (Error: )?/, ''), true); }
 }
 
+// Send outcomes: only 'sent' is sent. Everything else is said plainly, so a
+// toast never claims "Sent" for an opened/tap-to-send/ambiguous message.
+const SEND_STATE = {
+  sent: 'Sent', queued: 'Queued to send', sending: 'Sending…',
+  'opened-unconfirmed': 'Opened on the phone — not confirmed sent (tap Send there, then mark it sent)',
+  'tap-to-send-pending': 'Waiting for tap-to-send on the phone — not sent yet',
+  ambiguous: 'Not confirmed: check whether it went before trying again',
+  failed: 'Message did not go', cancelled: 'Message cancelled', pending: 'Not confirmed sent',
+};
+const SEND_SHORT = {
+  sent: 'told', queued: 'queued', sending: 'sending',
+  'opened-unconfirmed': 'opened, not confirmed', 'tap-to-send-pending': 'tap-to-send waiting',
+  ambiguous: 'not confirmed', failed: 'not told', cancelled: 'cancelled',
+};
+const sendLine = (x) => `${x.to || ''}: ${x.status === 'sent' || x.sent || x.ok && !x.status ? 'sent' : SEND_STATE[x.status || x.state] || x.status || 'not confirmed'}${x.error ? ` — ${x.error}` : ''}`;
+function toastSendResults(results) {
+  const list = [].concat(results || []);
+  if (!list.length) return;
+  toast(list.map(sendLine).join('\n'), list.some((x) => !(x.status === 'sent' || x.sent)));
+}
+
 let S = null;
 let page = localStorage.getItem('page') || 'queue';
 let openJobs = new Set();
@@ -226,7 +247,11 @@ function renderQueueInner() {
     const [label, cls] = STATUS[j.status] || [j.status, ''];
     const pct = j.bytesTotal ? (j.bytesDone / j.bytesTotal) * 100 : 0;
     const who = (j.notify || []).map((n) => `<span class="chip">${n.channel === 'whatsapp' ? 'WA' : '✉'} ${esc(n.name)}</span>`).join('');
-    const told = (j.notified || []).map((n) => { const st = n.state && n.state !== 'sent' ? SEND_STATE[n.state] || n.state : n.ok ? 'told' : 'not told'; return `<span class="badge ${n.ok && (!n.state || n.state === 'sent') ? 'ok' : 'warn'}" title="${esc(n.error || st)}">${esc(st)}: ${esc(n.to)}</span>`; }).join(' ');
+    const told = (j.notified || []).map((n) => {
+      const status = n.status || n.state || (n.ok || n.sent ? 'sent' : 'failed');
+      const st = SEND_SHORT[status] || status;
+      return `<span class="badge ${status === 'sent' ? 'ok' : 'warn'}" title="${esc(n.error || SEND_STATE[status] || st)}">${esc(st)}: ${esc(n.to)}</span>`;
+    }).join(' ');
     const open = openJobs.has(j.id);
     return `<div class="job ${j.status}" data-id="${j.id}">
       <div class="job-head" data-a="toggle">
@@ -276,7 +301,7 @@ $('#q-jobs').onclick = async (e) => {
   if (a === 'rmfile') call('removeFile', id, +e.target.dataset.i);
   if (a === 'dest') call('openPath', j.dest);
   if (a === 'report') call('reveal', j.report);
-  if (a === 'notify') { const r = await run(() => call('notifyJob', id)); r && toast(r.map((x) => `${x.to}: ${x.ok ? 'sent' : x.error}`).join('\n'), r.some((x) => !x.ok)); }
+  if (a === 'notify') { const r = await run(() => call('notifyJob', id)); if (r) toastSendResults(r); refresh(); }
   if (a === 'add') {
     const kind = await choose('Add to this job', ['Files', 'Folders']);
     if (!kind) return;
@@ -351,6 +376,7 @@ async function newJob(o) {
     : [...st.chats.map((c) => `<option value="${esc(c.chat)}">${c.group ? 'Group' : 'Chat'}</option>`),
       ...S.settings.contacts.filter((c) => c.chat && !st.chats.some((x) => x.chat === c.chat)).map((c) => `<option value="${esc(c.chat)}">told before</option>`)].join('');
   let refreshPreflight = null;
+  let preflightToken = 0;
   const drawWho = () => {
     $('#j-who').innerHTML = st.notify.map(checkedChip).join('') || '<span class="muted small">No one</span>';
     body.querySelectorAll('[data-rm]').forEach((b) => b.onclick = () => { st.notify.splice(+b.dataset.rm, 1); drawWho(); });
@@ -422,7 +448,28 @@ async function newJob(o) {
         Tells: ${st.notify.length ? st.notify.map((r) => `${esc(r.name)} (${r.channel})`).join(', ') : 'no one'}${st.notify.length ? ` · ${$('#j-auto').checked ? 'automatically' : 'only when you press Notify'}` : ''}
         ${dupes.length ? `<br><span class="warn-t">⚠ Same name more than once (${dupes.map(esc).join(', ')}): files may overwrite or skip each other — check the folders.</span>` : ''}
         ${inside ? '<br><span class="bad-t">⚠ The destination is inside a source folder — the copy would chase itself.</span>' : ''}
-        </div>${st.notify.length ? '<button type="button" class="btn sm ghost" id="j-preview" style="margin-top:7px">Preview the message</button><div class="msg" id="j-preview-text" hidden></div>' : ''}`;
+        </div><div id="j-preflight-backend" class="small" style="margin-top:5px"></div>${st.notify.length ? '<button type="button" class="btn sm ghost" id="j-preview" style="margin-top:7px">Preview the message</button><div class="msg" id="j-preview-text" hidden></div>' : ''}`;
+      // Backend preflight (queue.preflightJob): real file count, space,
+      // duplicate targets and likely skips, checked before anything is queued.
+      const token = ++preflightToken;
+      if (st.sources.length && dest) {
+        $('#j-preflight-backend').textContent = 'Checking files, space and duplicates…';
+        call('preflightJob', { sources: st.sources, dest, notify: st.notify.map(({ check, ...r }) => r), message: $('#j-msg')?.value || '' })
+          .then((pf) => {
+            if (token !== preflightToken || !$('#j-preflight-backend')) return;
+            const skipsVerified = (pf.likelySkips || []).filter((x) => x.verified).length;
+            const skipsUnverified = (pf.likelySkips || []).filter((x) => !x.verified).length;
+            const issues = (pf.issues || []).filter((i) => i.severity !== 'info');
+            $('#j-preflight-backend').innerHTML =
+              `${pf.fileCount.toLocaleString()} file(s), ${bytes(pf.totalBytes)}${pf.copyBytes !== pf.totalBytes ? ` · ${bytes(pf.copyBytes)} to copy` : ''}${pf.freeBytes != null ? ` · ${bytes(pf.freeBytes)} free at destination` : ''}` +
+              (pf.likelySkipCount ? `<br>${pf.likelySkipCount} already at the destination, likely skipped${skipsVerified ? ` (${skipsVerified} hash-verified` : ''}${skipsUnverified ? `${skipsVerified ? ', ' : ' ('}${skipsUnverified} without verification` : ''}${skipsVerified || skipsUnverified ? ')' : ''}` : '') +
+              (issues.length ? `<br>${issues.slice(0, 6).map((i) => `<span class="${i.severity === 'error' ? 'bad-t' : 'warn-t'}">${i.severity === 'error' ? '⛔' : '⚠'} ${esc(i.message)}</span>`).join('<br>')}` : '<br><span class="muted">No problems found.</span>');
+          })
+          .catch((e) => {
+            if (token !== preflightToken || !$('#j-preflight-backend')) return;
+            $('#j-preflight-backend').innerHTML = `<span class="warn-t">Preflight could not check: ${esc(String(e.message || e).replace(/^Error invoking remote method 'call': (Error: )?/, ''))}</span>`;
+          });
+      }
       if ($('#j-preview')) $('#j-preview').onclick = async () => {
         const t = await run(() => call('previewJobMessage', { name: $('#j-name').value, dest: $('#j-dest').value, message: $('#j-msg').value, recipient: st.notify[0] }));
         if (t != null) { $('#j-preview-text').hidden = false; $('#j-preview-text').textContent = t; }
@@ -464,7 +511,9 @@ const snoozed = (() => { try { return JSON.parse(localStorage.getItem('snoozed')
 const saveSnoozed = () => localStorage.setItem('snoozed', JSON.stringify(snoozed));
 const isSnoozed = (r) => (snoozed[r.id] || 0) > Date.now();
 function nextActionOf(r) {
-  if (r.pendingSend || r.sendState === 'opened-unconfirmed' || r.sendState === 'tap-to-send-pending') return 'Confirm the message was sent';
+  if ((S.sends || []).some((x) => x.needsAction && x.context?.requestId === r.id)
+    || r.pendingSendIds?.length || r.sendStatus && r.sendStatus !== 'sent'
+    || r.pendingSend || r.sendState === 'opened-unconfirmed' || r.sendState === 'tap-to-send-pending') return 'Confirm the message was sent';
   if (r.checklist?.state === 'draft') return 'Check and approve the checklist';
   if (r.checklist?.items?.some((i) => i.status === 'waiting')) return 'Find the waiting items on a drive';
   if (r.status === 'maybe') return 'Decide: is this a request?';
@@ -517,56 +566,98 @@ function renderTriage() {
   renderIntakeRecovery();
 }
 
-// Pending sends (review 6): shown when the backend reports a send that was only
-// opened on the phone / tap-to-send, or a job notification that did not go.
-// "Try again" uses notifyJob where that is the real path; "Mark sent" needs the
-// backend hook named in the report and never fakes success without it.
+// Pending sends: state.sends is the truth ({id, status, pending, needsAction,
+// actions, context, to, error}); job.notified[].status/actions fill in only
+// for sends the outbox list does not already carry. Actions come from the
+// backend, so the buttons offered are exactly the ones that are safe.
 function pendingSends() {
   const out = [];
-  for (const r of S.requests) {
-    const st = r.pendingSend?.state || r.sendState;
-    if (st && st !== 'sent') out.push({ kind: 'request', id: r.id, to: r.from?.name, state: st, at: r.pendingSend?.at });
+  const seen = new Set();
+  for (const x of S.sends || []) {
+    if (!x.needsAction && !x.pending && x.status !== 'failed') continue;
+    seen.add(x.id);
+    const req = x.context?.requestId ? S.requests.find((r) => r.id === x.context.requestId) : null;
+    const job = x.context?.jobId ? (S.queue?.jobs || []).find((j) => j.id === x.context.jobId) : null;
+    out.push({ ...x, contextLabel: job ? `copy “${job.name}”` : req ? `request from ${req.from.name}` : '' });
   }
   for (const j of S.queue?.jobs || []) for (const n of j.notified || []) {
-    if (n.state && n.state !== 'sent') out.push({ kind: 'job', id: j.id, to: n.to, state: n.state, error: n.error });
-    else if (n.ok === false) out.push({ kind: 'job', id: j.id, to: n.to, state: 'failed', error: n.error });
+    const status = n.status || n.state || (n.ok || n.sent ? 'sent' : 'failed');
+    if (status === 'sent' || (n.sendId && seen.has(n.sendId))) continue;
+    out.push({ id: n.sendId || null, jobId: j.id, to: n.to, status, error: n.error,
+      actions: n.actions || [], contextLabel: `copy “${j.name}”` });
   }
   return out;
 }
-const SEND_STATE = { 'opened-unconfirmed': 'Opened on the phone — not confirmed sent', 'tap-to-send-pending': 'Waiting for tap-to-send on the phone', pending: 'Not confirmed sent', failed: 'Message did not go' };
+const SEND_ACTIONS = {
+  'mark-sent': ['Mark sent', 'markSendSent'],
+  'mark-failed': ['Mark not sent', 'markSendFailed'],
+  retry: ['Try again', 'retrySend'],
+  'retry-force': ['Send another copy', 'retrySendForce'],
+  cancel: ['Cancel', 'cancelSend'],
+};
 function renderPendingSends() {
   const list = pendingSends();
   $('#r-pending').innerHTML = list.length ? `<div class="pending-send" role="alert"><h2>⚠ Messages not confirmed sent (${list.length})</h2>
-    ${list.map((x, i) => `<div class="row" style="margin-top:6px"><span><b>${esc(x.to || '')}</b> — ${esc(SEND_STATE[x.state] || x.state)}${x.error ? ` <span class="muted">(${esc(x.error)})</span>` : ''}</span><span style="flex:1"></span>
-      <button class="btn sm primary" data-send-retry="${i}">Try again</button>
-      <button class="btn sm" data-send-mark="${i}">Mark sent</button></div>`).join('')}</div>` : '';
-  $$('#r-pending [data-send-retry]').forEach((b) => b.onclick = async () => {
-    const x = list[+b.dataset.sendRetry];
-    if (x.kind === 'job') { const r = await run(() => call('notifyJob', x.id)); if (r) toast(r.map((y) => `${y.to}: ${y.ok ? 'sent' : y.error}`).join('\n'), r.some((y) => !y.ok)); }
-    else await run(() => call('retrySend', x.id), 'Trying again…');
-    refresh();
-  });
-  $$('#r-pending [data-send-mark]').forEach((b) => b.onclick = async () => {
-    const x = list[+b.dataset.sendMark];
-    const ok = await run(() => call('markSendSent', x.kind, x.id, x.to), 'Marked as sent');
-    if (ok === undefined) toast('This version cannot mark it sent yet — check the phone, then use Try again.', true);
+    ${list.map((x, i) => `<div class="row" style="margin-top:6px"><span><b>${esc(x.to || '')}</b>${x.contextLabel ? ` <span class="muted">(${esc(x.contextLabel)})</span>` : ''} — ${esc(SEND_STATE[x.status] || x.status)}${x.error ? ` <span class="muted">(${esc(x.error)})</span>` : ''}</span><span style="flex:1"></span>
+      ${(x.actions?.length ? x.actions : x.id ? ['mark-sent', 'retry-force'] : []).filter((a) => SEND_ACTIONS[a]).map((a) =>
+        `<button class="btn sm ${a === 'mark-sent' ? 'primary' : ''}" data-send-act="${a}" data-i="${i}">${SEND_ACTIONS[a][0]}</button>`).join('')}
+      ${!x.id && x.jobId ? `<button class="btn sm primary" data-send-act="notify-job" data-i="${i}">Notify again</button>` : ''}</div>`).join('')}</div>` : '';
+  $$('#r-pending [data-send-act]').forEach((b) => b.onclick = async () => {
+    const x = list[+b.dataset.i];
+    const act = b.dataset.sendAct;
+    if (act === 'notify-job') {
+      const r = await run(() => call('notifyJob', x.jobId));
+      if (r) toastSendResults(r);
+    } else if (act === 'retry-force' || SEND_ACTIONS[act]?.[1] === 'retrySendForce') {
+      if (!confirm(`This message may already have been sent to ${x.to}. Send another copy anyway?`)) return;
+      const r = await run(() => call('retrySend', x.id, { force: true }));
+      if (r) toastSendResults(r);
+    } else if (act === 'retry') {
+      const r = await run(() => call('retrySend', x.id));
+      if (r) toastSendResults(r);
+    } else {
+      const method = SEND_ACTIONS[act][1];
+      const r = await run(() => call(method, x.id));
+      if (r) toast(act === 'mark-sent' ? `Marked as sent to ${x.to}` : act === 'mark-failed' ? `Marked as not sent to ${x.to} — Try again is now safe` : `Cancelled the message to ${x.to}`);
+    }
     refresh();
   });
 }
 
-// Intake recovery (review 11): rendered when the backend exposes discarded /
-// duplicate-suppressed / grouped messages; absent data shows nothing.
+// Intake recovery: messages intake suppressed, grouped or discarded, held by
+// the backend (state.intakeRecovery) with restore/split/merge/dismiss.
+const INTAKE_REASONS = {
+  'duplicate-suppressed': 'duplicate', 'grouped-follow-up': 'grouped follow-up',
+  'low-score': 'read as small talk', 'ignored-sender': 'ignored sender',
+  'verified-business': 'verified business', 'already-seen': 'already seen',
+  'analysis-failed': 'could not be read',
+};
 function renderIntakeRecovery() {
   const items = S.intakeRecovery || S.discardedIntake || [];
-  $('#r-intake').innerHTML = items.length ? `<div class="intake-box"><h2>Recovered intake (${items.length})</h2>
-    <p class="small muted">Messages that were discarded, suppressed as duplicates, or grouped into another request.</p>
-    ${items.map((x, i) => `<div class="row" style="margin-top:6px"><span class="badge warn">${esc(x.reason || x.state || 'held')}</span><span><b>${esc(x.from?.name || x.from || '')}</b> ${esc(String(x.text || '').slice(0, 120))}</span><span style="flex:1"></span>
-      <button class="btn sm" data-intake="restore" data-i="${i}">Restore as request</button>
-      ${x.groupedInto ? `<button class="btn sm ghost" data-intake="split" data-i="${i}">Split out</button>` : ''}</div>`).join('')}</div>` : '';
+  $('#r-intake').innerHTML = items.length ? `<div class="intake-box"><h2>Held messages (${items.length})</h2>
+    <p class="small muted">Messages that were discarded, suppressed as duplicates, or grouped into another request. Nothing here was added as a request — restore it if it should have been.</p>
+    ${items.map((x, i) => {
+      const actions = x.actions?.length ? x.actions
+        : x.reason === 'grouped-follow-up' || x.groupedInto ? ['split', 'dismiss'] : ['restore', 'dismiss'];
+      const related = x.relatedRequestId || x.groupedInto;
+      return `<div class="row" style="margin-top:6px;align-items:flex-start"><span class="badge warn">${esc(INTAKE_REASONS[x.reason] || x.reason || x.state || 'held')}</span>
+      <span style="flex:1;min-width:220px"><b>${esc(x.from?.name || x.from || '')}</b> ${esc(String(x.text || x.summary || '').slice(0, 160))}
+      <span class="small muted">${x.detail ? `· ${esc(x.detail)}` : ''}${x.score != null ? ` · score ${x.score}` : ''}${x.imageCount ? ` · ${x.imageCount} picture(s) not kept` : ''}${x.fileNames?.length ? ` · ${esc(x.fileNames.join(', '))} not kept` : ''}${x.seenCount > 1 ? ` · seen ${x.seenCount} times` : ''}</span></span>
+      ${actions.includes('restore') ? `<button class="btn sm" data-intake="restore" data-i="${i}">Restore as request</button>` : ''}
+      ${actions.includes('split') ? `<button class="btn sm" data-intake="split" data-i="${i}">Split out</button>` : ''}
+      ${actions.includes('merge') && related ? `<button class="btn sm ghost" data-intake="merge" data-i="${i}">Merge into request</button>` : ''}
+      ${actions.includes('dismiss') ? `<button class="btn sm ghost" data-intake="dismiss" data-i="${i}">Dismiss</button>` : ''}</div>`;
+    }).join('')}</div>` : '';
   $$('#r-intake [data-intake]').forEach((b) => b.onclick = async () => {
     const x = items[+b.dataset.i];
-    const ok = await run(() => call(b.dataset.intake === 'split' ? 'splitIntake' : 'restoreIntake', x.id), 'Done');
-    if (ok === undefined) toast('Intake recovery needs backend support in this version.', true);
+    const act = b.dataset.intake;
+    const method = { restore: 'restoreIntake', split: 'splitIntake', merge: 'mergeIntake', dismiss: 'dismissIntake' }[act];
+    const r = await run(() => call(method, x.id, act === 'merge' ? (x.relatedRequestId || x.groupedInto) : undefined));
+    if (r === undefined) return;
+    toast(act === 'dismiss' ? 'Held message dismissed'
+      : act === 'merge' ? 'Merged into the request'
+      : act === 'split' ? 'Split out as its own request' : 'Restored as a request');
+    if (r?.id && act !== 'dismiss') { selReq = r.id; reqFilter = 'all'; }
     refresh();
   });
 }
@@ -652,7 +743,7 @@ function matchTable(rows, selectable, opts = {}) {
     const best = f[0];
     const sub = [best.exact ? '' : 'date differs — check', best.isFile ? 'single file' : 'folder',
       f.length > 1 ? `also on ${f.length - 1} other drive${f.length > 2 ? 's' : ''}` : ''].filter(Boolean).join(' · ');
-    return driveLabelHtml({ path: best.path, tape: best.tape, offline: best.offline, sub }, true)
+    return driveLabelHtml({ where: best.label || best.volumeLabel || '', path: best.path, tape: best.tape, offline: best.offline, sub }, true)
       + `<div class="prov" title="${esc(f.map((x) => x.path).join('\n'))}">${esc(best.path)}</div>`;
   };
   const anyDisk = rows.some((r) => r.found);
@@ -786,7 +877,7 @@ function checklistHtml(r) {
   const open = (i) => i.kind === 'copy' && !['done', 'copying', 'unavailable'].includes(i.status);
   // Every place the drive search found it by name: the same recording can be on several drives.
   const hits = (i) => !open(i) || !i.hits?.length ? '' : `<div class="cl-hits"><div class="small muted">Found on these drives (${i.hits.length}) — pick the one to copy from:</div>${i.hits.map((h, k) => `<div class="cl-hit">
-      <span>${driveLabelHtml({ where: h.where, path: h.path, sub: h.isFile ? `single file · ${bytes(h.size)}` : 'folder' })}${h.exact ? '' : '<div class="warn-t small">⚠ Date not in the name — check this is the right one</div>'}<div class="hit-path" title="${esc(h.path)}">${esc(h.path)}</div></span>
+      <span>${driveLabelHtml({ where: h.label || h.where, path: h.path, sub: h.isFile ? `single file · ${bytes(h.size)}` : 'folder' })}${h.exact ? '' : '<div class="warn-t small">⚠ Date not in the name — check this is the right one</div>'}<div class="hit-path" title="${esc(h.path)}">${esc(h.path)}</div></span>
       <button class="btn sm primary" data-hit="${k}">Use this drive</button></div>`).join('')}</div>`;
   const find = (i) => !open(i) ? '' : `<div class="row cl-find">
       <button class="btn sm ghost" data-a="find" ${c.searching ? 'disabled' : ''} title="Plugged-in hard drives only, not NAS shares">${i.searchedAt ? 'Search hard drives again' : 'Find on hard drives'}</button>
@@ -888,7 +979,9 @@ function wireChecklist(r, selected) {
   } else {
     $('#cl-complete').onclick = async () => {
       const text = await askText(`Message to ${r.from.name}`, '', await call('checklistMessage', r.id), 'Send');
-      if (text != null) run(() => call('completeRequest', r.id, text), 'Sent');
+      if (text == null) return;
+      const out = await run(() => call('completeRequest', r.id, text));
+      if (out) { toastSendResults(out.results || out); refresh(); }
     };
   }
 }
@@ -925,8 +1018,12 @@ async function replyDialog(r, text) {
       to = ch === 'email' ? { channel: 'email', name: v, address: v } : { channel: 'whatsapp', name: v, chat: v };
     }
     $('#rp-send').disabled = true; $('#rp-send').textContent = 'Sending…';
-    const ok = await run(() => call('replyToRequest', r.id, $('#rp-text').value, to), 'Sent');
-    if (ok) dlg.close(); else { $('#rp-send').disabled = false; $('#rp-send').textContent = 'Send'; }
+    const result = await run(() => call('replyToRequest', r.id, $('#rp-text').value, to));
+    if (result) {
+      toastSendResults(result);
+      dlg.close();
+      refresh();
+    } else { $('#rp-send').disabled = false; $('#rp-send').textContent = 'Send'; }
   };
 }
 
@@ -1003,12 +1100,14 @@ function renderFindInner() {
   const loaded = new Set((dr.drives || []).filter((d) => d.tape).map((d) => d.label));
   const away = (dr.tapes || []).filter((t) => !loaded.has(t.label));
   $('#f-stats').innerHTML += `<div style="margin-top:12px"><div class="row" style="justify-content:space-between"><div class="small"><b>${dr.recordings || 0}</b> recordings and <b>${dr.episodes || 0}</b> episodes known on drives and tapes. Disks are scanned when plugged in; <b>LTO tapes only when you press Tape ready</b> (drive light steady).</div>
-    <div class="row">${(S.settings.locate.extraRoots || []).map((p) => `<span class="chip">${esc(p)}<button data-rmroot="${esc(p)}" aria-label="Stop scanning ${esc(p)}">✕</button></span>`).join('')}<button class="btn sm" id="f-addroot">+ Folder</button><button class="btn sm" id="f-rescan" title="Rescans disks; tapes are left alone">Rescan disks</button>${catalogRollback ? '<button class="btn sm" id="f-rollback">Undo last import</button>' : ''}</div></div>
+    <div class="row">${(S.settings.locate.extraRoots || []).map((p) => `<span class="chip">${esc(p)}<button data-rmroot="${esc(p)}" aria-label="Stop scanning ${esc(p)}">✕</button></span>`).join('')}<button class="btn sm" id="f-addroot">+ Folder</button><button class="btn sm" id="f-rescan" title="Rescans disks; tapes are left alone">Rescan disks</button>${(S.catalog.rollbackAvailable || S.catalog.rollback || catalogRollback) ? `<button class="btn sm" id="f-rollback" title="${esc(S.catalog.rollback ? `Back to ${S.catalog.rollback.rows} rows from ${(S.catalog.rollback.files || []).join(', ')}` : 'Back to the previous catalogue')}">Undo last import</button>` : ''}</div></div>
     <div class="drive-cards">${drv || '<span class="muted small">No drives connected</span>'}</div>
     ${away.length ? `<div style="margin-top:12px"><div class="small muted">Remembered tapes (not in the drive now):</div><div class="drive-cards">${away.map((t) => `<div class="drive-card">${driveLabelHtml({ tape: t.label, offline: true })}<div class="dc-meta"><span><b>${t.recordings + t.episodes}</b> items · scanned ${new Date(t.scannedAt).toLocaleDateString()}</span><button class="btn sm ghost" data-forget="${esc(t.label)}" title="Forget this tape">Forget</button></div></div>`).join('')}</div></div>` : ''}</div>`;
   if ($('#f-rollback')) $('#f-rollback').onclick = () => run(async () => {
-    await call('rollbackCatalogImport');
-    catalogRollback = false; await refresh(); toast('Previous catalogue restored');
+    const st = await call('rollbackCatalogImport');
+    catalogRollback = !!(st.rollbackAvailable || st.rollback);
+    await refresh(); toast(`Previous catalogue restored (${st.rows} rows)`);
+    doFind();
   });
   $('#f-rescan').onclick = () => run(async () => { const n = await call('rescanDrives'); await refresh(); toast(`${n} recordings known`); doFind(); });
   $('#f-addroot').onclick = () => run(async () => { await call('addDriveRoot'); await refresh(); doFind(); });
@@ -1078,27 +1177,36 @@ $('#f-import').onclick = async () => {
   if (!files.length) return;
   let preview = null, previewErr = '';
   try { preview = await call('previewCatalogImport', files); }
-  catch (e) { previewErr = String(e.message || e); }
+  catch (e) { previewErr = String(e.message || e).replace(/^Error invoking remote method 'call': (Error: )?/, ''); }
   const c = S.catalog;
   const names = files.map((f) => f.split(/[\\/]/).pop()).join(', ');
+  const mappingOf = (sh) => Object.entries(sh.mapping || {}).filter(([, v]) => v != null && !(Array.isArray(v) && !v.length))
+    .map(([k, v]) => `${k} = ${(Array.isArray(v) ? v : [v]).map((h) => `“${esc(h)}”`).join(', ')}`).join(' · ')
+    || Object.entries(sh.roles || {}).filter(([, v]) => v != null && !(Array.isArray(v) && !v.length))
+      .map(([k, v]) => `${k} = ${(Array.isArray(v) ? v : [v]).map((i) => `“${esc((sh.headers || [])[i] ?? i)}”`).join(', ')}`).join(' · ');
   const detail = preview
-    ? `<p>${esc(preview.summary || `${preview.rows ?? '?'} rows in ${(preview.sheets || []).length} sheet(s)`)}${preview.sheets ? `<br>${preview.sheets.map((sh) => `${esc(sh.sheet || sh.name)}: ${sh.rows ?? '?'} rows${sh.roles ? ` · ${Object.entries(sh.roles).filter(([, v]) => v != null).map(([k, v]) => `${k} = “${esc((sh.headers || [])[v] ?? v)}”`).join(', ')}` : ''}`).join('<br>')}` : ''}</p>`
-    : `<p class="muted">No preview is available from this version, so the rows and column mapping cannot be checked before importing.</p>`;
+    ? `<p><b>${(preview.rows ?? 0).toLocaleString()} rows</b> in ${(preview.sheets || []).length} sheet(s)${preview.diff ? ` (${preview.diff.rowsDelta >= 0 ? '+' : ''}${preview.diff.rowsDelta.toLocaleString()} vs the current catalogue)` : ''}</p>
+       ${(preview.sheets || []).map((sh) => `<p class="small">${esc(sh.file ? `${sh.file} · ` : '')}${esc(sh.sheet || sh.name)}: ${(sh.rows ?? 0).toLocaleString()} rows${mappingOf(sh) ? `<br><span class="muted">${mappingOf(sh)}</span>` : ''}</p>`).join('')}
+       ${preview.diff?.suspiciousShrink ? '<p class="bad-t"><b>⚠ This is less than half the current catalogue — is it the right file?</b></p>' : ''}
+       ${preview.macro ? '<p class="warn-t">⚠ A file contains macros. They are not run; only cell values are read.</p>' : ''}
+       ${(preview.warnings || []).length ? `<p class="small warn-t">${preview.warnings.slice(0, 5).map((w) => esc(w.message || w.code || String(w))).join('<br>')}</p>` : ''}`
+    : `<p class="muted">The files could not be previewed${previewErr ? `: ${esc(previewErr)}` : ''}. Importing will try again and fail the same way if the file is the problem.</p>`;
   $('#dlg-body').innerHTML = `<h2>Import catalogue?</h2>
     <p><b>${esc(names)}</b> will replace the current catalogue${c.importedAt ? ` (${c.rows.toLocaleString()} rows from ${c.files.map(esc).join(', ')}, imported ${new Date(c.importedAt).toLocaleDateString()})` : ' (none imported yet)'}.</p>
     ${detail}
-    <p class="muted small">Open requests are re-matched against the new catalogue.${preview ? '' : ' If this is the wrong file, re-import the previous one to go back.'}</p>
+    <p class="muted small">Open requests are re-matched against the new catalogue. The previous catalogue is kept, so “Undo last import” on this page can bring it back.</p>
     <div class="dlg-actions"><button class="btn ghost" value="">Cancel</button><button type="button" class="btn primary" id="f-import-go">Replace catalogue</button></div>`;
-  dlg.onclose = null;
+  let committed = false;
+  dlg.onclose = () => { if (!committed && preview?.id) call('discardCatalogPreview', preview.id).catch(() => {}); };
   if (!dlg.open) dlg.showModal();
   $('#f-import-go').onclick = async () => {
     $('#f-import-go').disabled = true;
-    const st = await run(() => call('importCatalog', files));
+    const st = await run(() => preview?.id ? call('commitCatalogImport', preview.id) : call('importCatalog', files));
     if (!st) { $('#f-import-go').disabled = false; return; }
+    committed = true;
     dlg.close();
-    // Rollback hook: shown only when the backend confirms it kept a copy.
-    catalogRollback = !!(st.rollbackAvailable || preview?.rollbackAvailable);
-    toast(`Imported ${st.rows} rows${catalogRollback ? ' — Undo last import is on the Find page' : ''}`);
+    catalogRollback = !!(st.rollbackAvailable || st.rollback);
+    toast(`Imported ${st.rows.toLocaleString()} rows${catalogRollback ? ' — Undo last import is on the Find page' : ''}`);
     await refresh(); doFind();
   };
 };
@@ -1110,7 +1218,8 @@ function renderChannels() {
   $('#wa-status').textContent = wa[0]; $('#wa-status').className = `badge ${wa[1]}`;
   $('#wa-enabled').checked = se.whatsapp.enabled;
   const g = st.gmail;
-  $('#gm-status').textContent = g.status === 'watching' ? `Watching${g.lastCheck ? ' · checked ' + ago(g.lastCheck) : ''}` : g.status === 'error' ? g.error : g.hasPassword || g.google?.signedIn ? 'Not watching' : 'Not set up';
+  $('#gm-status').textContent = (g.status === 'watching' ? `Watching${g.lastCheck ? ' · checked ' + ago(g.lastCheck) : ''}` : g.status === 'error' ? g.error : g.hasPassword || g.google?.signedIn ? 'Not watching' : 'Not set up')
+    + (g.deadLetterCount ? ` · ⚠ ${g.deadLetterCount} message(s) set aside unread (still in Gmail, see Activity)` : '');
   $('#gm-status').className = `badge ${g.status === 'watching' ? 'ok' : g.status === 'error' ? 'bad' : ''}`;
   if (document.activeElement.closest?.('#page-channels') == null) {
     $('#gm-user').value = se.email.user; $('#gm-folder').value = se.email.folder; $('#gm-interval').value = se.email.intervalMin; $('#gm-domains').value = se.email.domains;
@@ -1217,7 +1326,22 @@ async function renderSync() {
     ? (mode === 'folder' ? (i.suggested ? `Google Drive found: ${i.suggested}` : 'Choose a folder that every computer syncs (Google Drive for desktop, OneDrive, a network share).') : '')
     : !i.ready ? (mode === 'gmail' ? 'Save the Gmail address and App Password on the Channels page first.' : 'Choose the shared folder.')
     : i.error ? `Problem: ${i.error}`
-    : `Through ${i.where} · last checked ${checked}${i.waiting ? ` · ${i.waiting} update(s) waiting for requests not caught here yet` : ''}${i.unsent ? ` · ${i.unsent} not written yet` : ''}`;
+    : `Through ${i.where} · last checked ${checked}${i.waiting ? ` · ${i.waiting} update(s) waiting for requests not caught here yet` : ''}${i.unsent ? ` · ${i.unsent} not written yet` : ''}${i.rejected ? ` · ${i.rejected} damaged sync record(s) rejected` : ''}${(i.warnings || []).length ? ` · ${i.warnings.join(' · ')}` : ''}`;
+  for (const id of ['#sy-backfill', '#sy-snapshot']) if ($(id)) $(id).disabled = !s.enabled;
+  // Ambiguous updates: held until a person picks which request they belong to.
+  const ambiguous = s.enabled ? (i.ambiguous || S.sync?.ambiguous || []) : [];
+  $('#sy-ambiguous').innerHTML = ambiguous.length ? `<div class="pending-send" role="alert" style="margin-top:10px">
+    <h2>Sync updates needing your choice (${ambiguous.length})</h2>
+    ${ambiguous.map((a, ai) => `<div class="row" style="margin-top:6px"><span>“${esc(a.note || a.status)}” from ${esc(a.machine || 'another computer')} matches more than one request:</span>
+      ${(a.candidates || []).map((cand) => {
+        const r = S.requests.find((x) => x.id === cand.id);
+        return `<button class="btn sm" data-sy-resolve="${ai}" data-req="${esc(cand.id)}">${esc(r ? `${r.from.name} — ${(r.analysis?.summary || r.text || '').slice(0, 60)}` : cand.id)}</button>`;
+      }).join('')}</div>`).join('')}</div>` : '';
+  $$('#sy-ambiguous [data-sy-resolve]').forEach((b) => b.onclick = async () => {
+    const a = ambiguous[+b.dataset.syResolve];
+    const out = await run(() => call('resolveSyncAmbiguity', a.eventId, b.dataset.req), 'Sync update applied to that request');
+    if (out) refresh();
+  });
 }
 const saveSync = () => run(async () => {
   const mode = $('#sy-mode').value;
@@ -1232,6 +1356,16 @@ $('#sy-machine').onchange = saveSync;
 $('#sy-folder').onchange = saveSync;
 $('#sy-browse').onclick = () => run(async () => { const [d] = await call('pick', 'dest'); if (d) { $('#sy-folder').value = d; await saveSync(); } });
 $('#sy-now').onclick = () => run(async () => { const n = await call('syncNow'); toast(n ? `${n} update(s) from other computers` : 'Up to date'); await refresh(); });
+$('#sy-backfill').onclick = () => run(async () => {
+  const out = await call('syncBackfill');
+  toast(`Backfill done: published ${out.published}, applied ${out.changed}`);
+  await refresh();
+});
+$('#sy-snapshot').onclick = () => run(async () => {
+  const out = await call('publishSyncSnapshot');
+  toast(out.published ? `Published ${out.published} request status(es)` : 'Nothing new to publish');
+  await refresh();
+});
 $('#s-save').onclick = () => run(async () => {
   const templates = {};
   for (const k of ['copyDone', 'copyFailed', 'located', 'notFound', 'requestDone', 'requestPartial']) templates[k] = $(`#t-${k}`).value;
@@ -1273,7 +1407,11 @@ $('#s-diag').onclick = () => run(async () => { const p = await call('saveDiagnos
 
 // ---------------------------------------------------------------- activity
 function renderActivity() {
-  $('#act').innerHTML = S.activity.map((a) => `<div class="act"><span class="t">${new Date(a.at).toLocaleString()}</span><span>${esc(a.text)}</span></div>`).join('') || '<div class="empty">Nothing yet</div>';
+  const recovery = (S.stateRecovery || []).map((r) => `<div class="act"><span class="t">${new Date(r.at).toLocaleString()}</span><span>⚠ ${esc(r.file)} was damaged${r.recoveredFrom ? ' and recovered from its backup' : ' and restarted from defaults'}${r.quarantinePath ? ` (damaged copy kept as ${esc(String(r.quarantinePath).split(/[\\/]/).pop())})` : ''}</span></div>`).join('')
+    + (S.queueRecovery ? `<div class="act"><span class="t">${new Date(S.queueRecovery.at).toLocaleString()}</span><span>⚠ queue.json was damaged${S.queueRecovery.recoveredFrom ? ' and recovered from its backup' : ' and the queue restarted empty'}</span></div>` : '');
+  const dead = (S.gmailDeadLetters || []).map((d) => `<div class="act"><span class="t">${new Date(d.at).toLocaleString()}</span><span>⚠ Gmail dead letter${d.uid != null ? ` (uid ${esc(d.uid)})` : ''}: ${esc(d.reason || '')}${d.error ? ` — ${esc(d.error)}` : ''} The mail is still in Gmail.</span></div>`).join('');
+  $('#act').innerHTML = recovery + dead
+    + (S.activity.map((a) => `<div class="act"><span class="t">${new Date(a.at).toLocaleString()}</span><span>${esc(a.text)}</span></div>`).join('') || '<div class="empty">Nothing yet</div>');
 }
 
 // ---------------------------------------------------------------- wiring
@@ -1310,6 +1448,8 @@ window.api.on('queue', (q) => { if (!S) return; S.queue = q; renderQueue(); });
 window.api.on('requests', (r) => { if (!S) return; S.requests = r; renderRequests(); });
 window.api.on('activity', (a) => { if (!S) return; S.activity = a; if (page === 'activity') renderActivity(); });
 window.api.on('status', (st) => { if (!S) return; S.status = st; if (page === 'channels') renderChannels(); render(); });
+window.api.on('sends', (sends) => { if (!S) return; S.sends = sends; renderRequests(); renderQueue(); });
+window.api.on('intakeRecovery', (items) => { if (!S) return; S.intakeRecovery = items; renderRequests(); });
 
 refresh().then(() => go(page));
 setInterval(() => page === 'requests' && renderRequests(), 60000);
