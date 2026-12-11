@@ -729,7 +729,6 @@ const itemId = () => crypto.randomBytes(4).toString('hex');
 const slimRow = ({ found, ...row }) => row;
 // "Live Garba (Navratri,Garba), Adalaj, 17 Oct 2026"; a row with no topic starts at its event.
 const itemTitle = (row) => rowLine(row).split('\n')[0].replace(/^•\s*/, '').replace(/^\((.+?)\)/, '$1');
-const rootName = (p) => String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || String(p || '');
 const isDone = (i) => i.status === 'done';
 // The disk a path is on, by its volume label when the drive list knows it
 // ("HD 2026 (E:\\)"), else "E:\\", or the volume's name on a Mac
@@ -1238,7 +1237,7 @@ const api = {
     if (related && rec.text && related.text.includes('\n' + rec.text)) {
       related.text = related.text.replace('\n' + rec.text, '');
       related.history.push({ at: Date.now(), text: 'A grouped follow-up was split out as its own request' });
-      await analyseRequest(related);
+      try { await analyseRequest(related); } catch (e) { activity(`Split done, but re-reading the original request failed: ${e.message}`); }
       saveRequests();
     }
     dropIntake(rec);

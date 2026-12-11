@@ -1340,7 +1340,7 @@ async function renderSync() {
   $$('#sy-ambiguous [data-sy-resolve]').forEach((b) => b.onclick = async () => {
     const a = ambiguous[+b.dataset.syResolve];
     const out = await run(() => call('resolveSyncAmbiguity', a.eventId, b.dataset.req), 'Sync update applied to that request');
-    if (out) refresh();
+    if (out) { await refresh(); renderSync(); }
   });
 }
 const saveSync = () => run(async () => {
@@ -1359,12 +1359,12 @@ $('#sy-now').onclick = () => run(async () => { const n = await call('syncNow'); 
 $('#sy-backfill').onclick = () => run(async () => {
   const out = await call('syncBackfill');
   toast(`Backfill done: published ${out.published}, applied ${out.changed}`);
-  await refresh();
+  await refresh(); renderSync();
 });
 $('#sy-snapshot').onclick = () => run(async () => {
   const out = await call('publishSyncSnapshot');
   toast(out.published ? `Published ${out.published} request status(es)` : 'Nothing new to publish');
-  await refresh();
+  await refresh(); renderSync();
 });
 $('#s-save').onclick = () => run(async () => {
   const templates = {};
