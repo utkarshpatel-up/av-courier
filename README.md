@@ -154,30 +154,24 @@ hand-set 7), and `node scripts/version.mjs check` fails if
 
 1. `node scripts/version.mjs set X.Y.Z` (updates `package.json` + lockfile).
 2. Move the `CHANGELOG.md` "Unreleased" notes under a `## [X.Y.Z]` heading.
-3. Commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
-4. `.github/workflows/release.yml` re-runs the full CI (Node tests on Windows
-   and macOS, Android unit tests/lint/builds, dependency audit, version
-   check), builds the Windows installer + portable zip, the macOS dmg + zip
-   and the Android APK, writes `SHA256SUMS.txt` over all of them, and
-   publishes a GitHub release with the changelog section as its notes.
-   Every push/PR also runs `.github/workflows/ci.yml` with the same checks
-   plus packaged artifacts (unsigned) for inspection.
+3. Commit and tag locally (`git tag vX.Y.Z`) if wanted.
+4. Build locally: `npm test`, `npm run dist:win` on Windows,
+   `bash scripts/build-mac.sh` on macOS, and the Android debug APK
+   (`./gradlew assembleDebug`). Run `npm run checksums` over `dist/` when
+   sharing artifacts. This is a personal-use app: there is no CI/release
+   workflow in the repo and no store signing.
 
-**Signing (all optional, all via secrets — never commit a key)**
+**Personal-use signing decision**
 
-| Artifact | GitHub Actions secrets | Without them |
-|---|---|---|
-| Android APK | `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` | Unsigned APK, named `…-Android-unsigned.apk`; cannot upgrade an installed build |
-| Windows | `WINDOWS_CSC_LINK` (base64 `.pfx` or URL), `WINDOWS_CSC_KEY_PASSWORD` | Unsigned; SmartScreen warns on first run |
-| macOS | `MAC_CSC_LINK` (base64 Developer ID `.p12`), `MAC_CSC_KEY_PASSWORD`, plus `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` to notarize | Ad-hoc signed only; right-click → Open on first launch |
-
-Locally the same values are read from the environment (`CSC_LINK`,
-`CSC_KEY_PASSWORD`, `APPLE_*` for desktop; `AVC_ANDROID_KEYSTORE`,
-`AVC_ANDROID_KEYSTORE_PASSWORD`, `AVC_ANDROID_KEY_ALIAS`,
-`AVC_ANDROID_KEY_PASSWORD` or a git-ignored `android/keystore.properties` for
-Android). See `android/README.md` for creating the one permanent Android
-keystore and backing it up — losing it means every phone must uninstall
-(losing its data) to accept a differently-signed build.
+- **Windows:** unsigned. SmartScreen may warn on first run; verify the
+  SHA-256, then use “More info → Run anyway”.
+- **macOS:** ad-hoc signed only (no Developer ID/notarization); right-click
+  → Open on first launch.
+- **Android:** Android will not install a truly unsigned APK, so personal
+  builds use the debug key (`assembleDebug`) or an optional self-signed
+  keystore if one is configured. There is no Play/store signing. Keep using
+  builds from the same key for upgrades; changing keys requires uninstalling
+  and loses phone data/pairing.
 
 **Updates.** There is no auto-updater wired into the app yet: updating means
 downloading the new release and installing it over the old one. The build is
@@ -211,9 +205,7 @@ yet enforced: generate `android/app/gradle.lockfile`
 (`./gradlew --write-verification-metadata sha256`) on a machine with the SDK,
 commit both, then make locking unconditional. Likewise pin
 `distributionSha256Sum` in `gradle-wrapper.properties` (see the TODO there).
-CI already validates the Gradle wrapper and fails on critical production
-`npm audit` findings (full report uploaded as an artifact; tighten the gate
-to `--audit-level=high` once it is clean).
+Run `npm audit --omit=dev --audit-level=high` locally before a release.
 
 ## Backup
 
@@ -225,11 +217,8 @@ Back up these, separately from the app itself:
   encrypted passwords/tokens. Copy it while the app is closed. Encrypted
   secrets are tied to the OS user account, so on a new PC/account expect to
   re-enter the Gmail App Password / Claude key and re-pair phones.
-- **Android signing keystore** (+ its passwords in a password manager): one
-  permanent key, backed up outside this repo, ideally in two places. This is
-  the single most important backup; see `android/README.md`.
-- **Desktop signing certificates** (`.pfx`/`.p12`) if/when they exist, same
-  treatment.
+- If you ever switch Android from the debug key to a self-signed keystore,
+  back that keystore and its passwords up outside this repo.
 - The catalogue spreadsheet source, if it is not already kept elsewhere.
 
 The phone app's own data (inbox, pairing) is not backed up by Android
@@ -270,11 +259,11 @@ handed to the PC are safe there; un-handed-over phone requests are not.
   releases must use the one permanent keystore.
 - **Windows SmartScreen / macOS Gatekeeper warnings.** Expected for unsigned
   builds; verify the SHA-256 first, then "More info → Run anyway" (Windows)
-  or right-click → Open (macOS). Signed/notarized releases remove this.
+  or right-click → Open (macOS). This is expected for personal-use builds.
 - **Requests stopped arriving from the phone.** Muted chats raise no
   notification; notification access may have been revoked by an OS update;
   set the app's battery use to *Unrestricted* on Xiaomi/Oppo/Vivo/Samsung.
-- **Version check fails in CI.** `package.json`, `package-lock.json` and
+- **Version check fails.** `package.json`, `package-lock.json` and
   `CHANGELOG.md` disagree, or the tag does not match: run
   `npm run version:check` locally and fix what it names
   (`npm run version:sync` repairs the lockfile).

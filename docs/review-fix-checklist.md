@@ -1,8 +1,8 @@
 # Review fix checklist — branch `fix/all-review-issues`
 
-Base `ef14160` (v0.1.8). Not pushed. Node tests: 144/144 pass (was 55).
+Base `ef14160` (v0.1.8). Merged to `main` without GitHub workflow files (token lacks `workflow` scope). Node tests: 144/144 pass (was 55).
 Android: 47 JUnit tests passed via manual kotlinc compile in the Android workstream;
-Gradle/lint/assemble need CI or a machine with JDK+SDK+network.
+Gradle/lint/assemble need a machine with JDK+SDK+network.
 
 | # | Item | Status | Commit(s) |
 |---|------|--------|-----------|
@@ -26,17 +26,16 @@ Gradle/lint/assemble need CI or a machine with JDK+SDK+network.
 | 18 | Honest/actionable search, confidence, provenance, filters | Done | 5e6c5d0 |
 | 19 | Catalogue import preview/rollback (mapping editor UI not built; API supports overrides) | Done* | 6118f04, 86a4d84, d8f8f23 |
 | 20 | Triage + accessibility | Done | 5e6c5d0, d8f8f23 |
-| 21 | Signed Android release config (keystore = user action) | Hooks done | 923533e |
-| 22 | CI + reproducible releases + checksums | Done (first CI run after push) | 923533e |
+| 21 | Android signing | Personal-use decision: debug/self-signed APK; no store signing | 923533e |
+| 22 | Reproducible local builds + checksums | Done; workflow files omitted from main | 923533e |
 | 23 | Protocol v2 negotiation + host failover | Done | 0f7afd5, 994dad3 |
 | + | Message sending hit-and-miss (WhatsApp confirmation, no ambiguous fallback, persistent idempotent outbox, retries) | Done | 10a4192 |
 | + | Drive labels checklist + Find readable + screenshots | Done | 5e6c5d0, d8f8f23 |
 | + | Sync identity/conflicts/validation/backfill/ambiguity UI | Done | 6118f04, 86a4d84 |
-| + | Oracle hub | Design only (next phase): docs/oracle-sync-hub.md | 0308b00 |
+| + | Oracle hub | Approved: build from docs/oracle-sync-hub.md | 0308b00 |
 
 ## External blockers / user actions
-- Android release keystore creation + backup + CI secrets (see android/README.md).
-- Optional Windows/macOS signing certificates + Apple notarization credentials.
+- No signing certificates/keystore custody required for personal use (Windows unsigned; Android debug/self-signed).
 - Gradle lockfile/verification metadata/wrapper checksum generation on JDK machine.
-- Push branch, watch first CI run, real-device Android upgrade test.
+- Real-device Android upgrade test with same-key APK.
 - Checklist completion template still says "copied and verified" without per-item totals.

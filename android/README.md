@@ -74,12 +74,14 @@ The debug APK is `app/build/outputs/apk/debug/app-debug.apk`. `local.properties`
 promo messages are not data requests*, plus a table of results printed by the JS version. If
 `electron/extract.js` changes, regenerate that table.
 
-## Signed release build (do this once, properly)
+## Personal-use build signing
 
 A debug APK is signed with the build machine's debug key: a debug APK from another machine, or a
 release APK, **cannot upgrade** an installed build signed with a different key. Android then
 refuses the install, and the only way through is uninstalling — which loses the phone inbox and
-pairing. So releases use **one permanent keystore**, created once and backed up outside this repo:
+pairing. For personal use, the default is the debug APK (`assembleDebug`, debug-key signed; a
+truly unsigned APK cannot be installed by Android). Optionally, one self-signed keystore can be
+used instead, created once and backed up outside this repo:
 
 ```
 keytool -genkeypair -v -keystore av-courier-release.jks -alias av-courier \
@@ -102,26 +104,20 @@ keytool -genkeypair -v -keystore av-courier-release.jks -alias av-courier \
   Then `./gradlew assembleRelease` writes a signed
   `app/build/outputs/apk/release/app-release.apk`. Verify with
   `apksigner verify --verbose app-release.apk` (in the SDK `build-tools` folder).
-- CI/release builds get the same values from GitHub Actions secrets
-  (`ANDROID_KEYSTORE_BASE64` is the base64 of the `.jks` file, plus
-  `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`); see
-  `.github/workflows/release.yml`.
-- **Unsigned fallback:** with none of the four values set, `assembleRelease` still succeeds but
-  prints a warning and produces `app-release-unsigned.apk`. That is only for quick tests — it
-  cannot upgrade any installed build. With only *some* values set the build fails on purpose, so
-  a typo can never silently ship an unsigned release.
-- Before calling a release done, install the signed APK **over** the previous signed build on a
+- **Unsigned release fallback:** with none of the four values set, `assembleRelease` produces
+  `app-release-unsigned.apk`, which Android cannot install. Use `assembleDebug` for personal
+  installs. With only *some* values set the build fails on purpose.
+- Before calling a build done, install the APK **over** the previous same-key build on a
   real phone and confirm the inbox/pairing survive (upgrade test), and check the version shown
   in the app matches the PC.
 
 ## Install on the phone (sideload)
 
-1. Copy the APK to the phone (USB, Quick Share, or Google Drive) and open it. Prefer the signed
-   release APK from the GitHub release; verify its SHA-256 against the release `SHA256SUMS.txt`.
+1. Copy the debug/self-signed APK to the phone (USB, Quick Share, or Google Drive) and open it.
 2. Allow *Install unknown apps* for the app you opened it with when Android asks.
 3. Open **AV Courier** → allow notifications → **Open notification access** → turn AV Courier on.
 
-Upgrading: install the newer signed APK over the old one (same key, higher `versionCode`) and
+Upgrading: install the newer APK over the old one (same key, higher `versionCode`) and
 data/pairing are kept. Downgrading is refused by Android; a rollback means uninstall + install
 the old APK, losing phone data — see "Releases, updates and rollback" in the top-level README.
 
