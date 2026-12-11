@@ -293,7 +293,10 @@ class PcLink(private val app: App) {
     private fun connect() {
         val token = prefs.token ?: return
         if (prefs.hosts.isEmpty()) return
-        val req = Request.Builder().url(base() + "/api/events")
+        // caps=claim: the PC offers sends by id (send-available) and this
+        // phone claims one (POST /api/claim) before seeing its text, so
+        // exactly one phone ever holds a message.
+        val req = Request.Builder().url(base() + "/api/events?caps=claim")
             .header("Authorization", "Bearer $token").header("Accept", "text/event-stream").protocol().build()
         source = EventSources.createFactory(stream).newEventSource(req, object : EventSourceListener() {
             override fun onOpen(eventSource: EventSource, response: Response) {
@@ -345,8 +348,16 @@ class PcLink(private val app: App) {
         try {
             when (type) {
                 "send" -> io.execute { deliver(JSONObject(data)) }
-                // Another phone sent this one: never send it here as well.
-                "sent" -> JSONObject(data).str("id").takeIf { it.isNotEmpty() }?.let { ledger.noteSentElsewhere(it) }
+                // A message is available: claim it before seeing its text.
+                "send-available" -> io.execute {
+                    val m = JSONObject(data)
+                    claimAndDeliver(m.str("id"), m.optInt("attempt", 1).coerceAtLeast(1))
+                }
+                // Another phone sent this attempt: never send it here as well.
+                "sent" -> JSONObject(data).let { m ->
+                    m.str("id").takeIf { it.isNotEmpty() }
+                        ?.let { ledger.noteSentElsewhere(it, m.optInt("attempt", 1).coerceAtLeast(1)) }
+                }
                 // A copy finished on the PC, and whether the requester was told.
                 "notice" -> JSONObject(data).let { Notifications.notice(app, it.str("title"), it.str("body"), it.optBoolean("ok", true)) }
                 "queue", "status" -> {
@@ -383,25 +394,67 @@ class PcLink(private val app: App) {
      * death, another phone) never sends the same message twice: the stored outcome
      * is reported again instead.
      */
+    /**
+     * Claims an offered send (POST /api/claim {id}) and delivers the payload
+     * only when this phone won the lease. Another phone winning (409), or the
+     * message already being handled, is recorded for that attempt so it is
+     * never sent here as well. Blocking: call on the io thread.
+     */
+    private fun claimAndDeliver(id: String, attempt: Int) {
+        if (id.isEmpty()) return
+        // Already handled here (replay of the offer): report, do not re-claim.
+        ledger.get(id, attempt)?.let { existing ->
+            if (existing.state == null) {
+                ledger.finish(id, SendState.OPENED_UNCONFIRMED, existing.route,
+                    "This phone was interrupted while sending: check the chat before sending again", attempt)
+            }
+            ledger.get(id, attempt)?.let { report(it) }
+            return
+        }
+        val claimed = try {
+            JSONObject(exec(http, "/api/claim", JSONObject()
+                .put("id", id).put("attempt", attempt).put("protocol", Protocol.CURRENT)))
+        } catch (e: PcError) {
+            when (e.code) {
+                409 -> ledger.noteSentElsewhere(id, attempt) // another phone holds it
+                404 -> Unit // unknown to the PC now: nothing to do
+                else -> Unit // unreachable/refused: the PC re-offers on reconnect
+            }
+            return
+        }
+        if (!claimed.isNull("protocol")) {
+            Protocol.problem(Protocol.negotiate(claimed.optInt("protocol")), claimed.optInt("protocol"))
+                ?.let { return } // incompatible PC: do not send blind
+        }
+        if (claimed.optBoolean("alreadyHandled")) {
+            if (claimed.str("status") == "sent") ledger.noteSentElsewhere(id, attempt)
+            return
+        }
+        if (claimed.has("to") || claimed.has("text")) deliver(claimed)
+    }
+
     private fun deliver(m: JSONObject) {
         val id = m.str("id")
         if (id.isEmpty()) return
+        // Dedupe is per attempt: a forced retry (new attempt) must send, a
+        // replay of the same attempt must not.
+        val attempt = m.optInt("attempt", 1).coerceAtLeast(1)
         if (!m.isNull("protocol")) {
             Protocol.problem(Protocol.negotiate(m.optInt("protocol")), m.optInt("protocol"))?.let { problem ->
-                if (ledger.claim(id) == null) ledger.finish(id, SendState.FAILED, "phone", problem)
-                ledger.get(id)?.let { report(it) }
+                if (ledger.claim(id, attempt) == null) ledger.finish(id, SendState.FAILED, "phone", problem, attempt)
+                ledger.get(id, attempt)?.let { report(it) }
                 return
             }
         }
-        val existing = ledger.claim(id)
+        val existing = ledger.claim(id, attempt)
         if (existing != null) {
             // Already handled (or claimed by a process that died mid-send): report the
             // known outcome, or opened-unconfirmed when nobody knows — never resend.
             if (existing.state == null) {
                 ledger.finish(id, SendState.OPENED_UNCONFIRMED, existing.route,
-                    "This phone was interrupted while sending: check the chat before sending again")
+                    "This phone was interrupted while sending: check the chat before sending again", attempt)
             }
-            ledger.get(id)?.let { report(it) }
+            ledger.get(id, attempt)?.let { report(it) }
             return
         }
         val to = m.optJSONObject("to") ?: JSONObject()
@@ -419,13 +472,13 @@ class PcLink(private val app: App) {
         } catch (e: Exception) {
             Sender.Outcome(SendState.FAILED, "phone", e.message)
         }
-        ledger.finish(id, out.state, out.route, out.error)
-        ledger.get(id)?.let { report(it) }
+        ledger.finish(id, out.state, out.route, out.error, attempt)
+        ledger.get(id, attempt)?.let { report(it) }
     }
 
     /** The user tapped "I sent it" on a tap-to-send notification. */
     fun markSent(id: String) {
-        if (ledger.markSent(id)) io.execute { ledger.get(id)?.let { report(it) } }
+        if (ledger.markSent(id)) io.execute { ledger.latest(id)?.let { report(it) } }
     }
 
     /**
@@ -439,14 +492,16 @@ class PcLink(private val app: App) {
         try {
             exec(http, "/api/sent", JSONObject()
                 .put("id", e.id)
+                .put("attempt", e.attempt)
                 .put("ok", state.ok) // v1 PCs: true only when it really was sent
                 .put("state", state.wire)
+                .put("status", state.wire)
                 .put("route", e.route)
                 .put("error", e.error ?: JSONObject.NULL)
                 .put("protocol", Protocol.CURRENT))
             // Any answer means the PC heard it (even "unknown message": it has
             // already timed out or another phone reported first).
-            ledger.markReported(e.id)
+            ledger.markReported(e.id, e.attempt)
         } catch (x: PcError) {
             if (x.code != 401) main.postDelayed({ io.execute { flushReports() } }, 30_000L)
         }
@@ -461,9 +516,9 @@ class PcLink(private val app: App) {
                 // was interrupted. Unknown is reported as opened-unconfirmed.
                 if (e.at >= startedAt) continue // a send in flight right now
                 ledger.finish(e.id, SendState.OPENED_UNCONFIRMED, e.route,
-                    "This phone was interrupted while sending: check the chat before sending again")
+                    "This phone was interrupted while sending: check the chat before sending again", e.attempt)
             }
-            ledger.get(e.id)?.let { report(it) }
+            ledger.get(e.id, e.attempt)?.let { report(it) }
         }
     }
 

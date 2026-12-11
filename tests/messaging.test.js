@@ -275,7 +275,7 @@ test('two phones: a send is claimed by one, never broadcast to both', async (t) 
   assert.equal(la.events.filter((e) => e.ev === 'send' && !e.data.replay).length
     + lb.events.filter((e) => e.ev === 'send' && !e.data.replay).length, 1);
   const ack = await (await req('POST', '/api/sent', { id: 'm1', ok: true, route: 'phone-opened' }, holder.token)).json();
-  assert.deepEqual(ack, { ok: true, status: 'opened-unconfirmed' });
+  assert.deepEqual(ack, { ok: true, status: 'opened-unconfirmed', attempt: 1, protocol: 2 });
   assert.equal((await sending).status, 'opened-unconfirmed', 'opened is pending, not sent');
   assert.equal((await dupe).status, 'opened-unconfirmed');
   assert.equal((await r.sendViaPhone(to, 'ready', 's', { id: 'm1' })).status, 'opened-unconfirmed', 'recorded outcome, no resend');

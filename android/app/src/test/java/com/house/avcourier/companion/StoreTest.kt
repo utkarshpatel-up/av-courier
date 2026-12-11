@@ -96,6 +96,25 @@ class StoreTest {
         assertFalse(ledger.markSent("missing"))
     }
 
+    @Test fun sendLedgerDedupesPerAttemptSoForcedRetrySends() {
+        val ledger = SendLedger(tmp.root)
+        assertNull(ledger.claim("abc", attempt = 1))
+        ledger.finish("abc", SendState.OPENED_UNCONFIRMED, "phone-opened", null, attempt = 1)
+        assertNotNull(ledger.claim("abc", attempt = 1)) // replay of attempt 1: never resend
+        // A forced retry is a new attempt of the same id: it must send.
+        assertNull(ledger.claim("abc", attempt = 2))
+        ledger.finish("abc", SendState.SENT, "phone-reply", null, attempt = 2)
+        assertEquals(SendState.SENT, ledger.get("abc", 2)!!.state)
+        assertEquals(SendState.OPENED_UNCONFIRMED, ledger.get("abc", 1)!!.state)
+        assertEquals(2, ledger.latest("abc")!!.attempt)
+        // Attempt survives a reload, and reporting is per attempt.
+        val reloaded = SendLedger(tmp.root)
+        assertNotNull(reloaded.claim("abc", attempt = 2))
+        reloaded.markReported("abc", 2)
+        assertEquals(1, reloaded.unreported().size) // attempt 1 still unreported
+        assertEquals(1, reloaded.unreported()[0].attempt)
+    }
+
     @Test fun pendingJsonRoundTripsWithRetryState() {
         val p = Pending("id1", "hello", 42, attempts = 3, nextTryAt = 99, lastError = "refused", dead = true)
         val back = Pending.from(p.toJson())

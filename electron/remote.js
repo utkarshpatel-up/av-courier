@@ -28,6 +28,14 @@ const PHONE_CALLS = new Set([
   'pendingSends', 'markSendSent', 'retrySend',
 ]);
 
+// Protocol v2 (android Protocol.kt): the PC announces X-AVC-Protocol: 2 on
+// every response and a `protocol` field in /pair and /api/state; phones send
+// X-AVC-Protocol / X-AVC-Protocol-Min headers (and body fields). A phone
+// whose minimum is newer than this PC is refused with 426 instead of being
+// half-understood; a phone announcing nothing is a v1 phone and still works
+// (legacy direct 'send' payloads, no claim step).
+const PROTOCOL = 2;
+const PROTOCOL_MIN = 1;
 const CODE_TTL = 10 * 60000;
 const CODE_TRIES = 5;
 // Calls carry at most a spreadsheet the phone could not read (10 MB, base64).
@@ -391,9 +399,20 @@ class Remote extends EventEmitter {
 
   _json(res, code, body) {
     if (res.headersSent) return res.end();
-    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+      'X-AVC-Protocol': String(PROTOCOL), 'X-AVC-Protocol-Min': String(PROTOCOL_MIN) });
     res.end(JSON.stringify(body ?? null));
   }
+
+  // The phone's announced protocol (headers win, body fields as fallback).
+  _phoneProtocol(req, body) {
+    const num = (v) => { const n = Number(v); return Number.isInteger(n) && n > 0 ? n : null; };
+    return {
+      protocol: num(req.headers['x-avc-protocol']) ?? num(body?.protocol),
+      protocolMin: num(req.headers['x-avc-protocol-min']) ?? num(body?.protocolMin),
+    };
+  }
+  _protocolTooNew(phone) { return phone.protocolMin != null && phone.protocolMin > PROTOCOL; }
 
   _body(req) {
     return new Promise((resolve, reject) => {
@@ -410,16 +429,29 @@ class Remote extends EventEmitter {
     const route = `${req.method} ${url.pathname}`;
 
     if (route === 'POST /pair') {
-      const r = this._pair(await this._body(req));
-      return r ? this._json(res, 200, r) : this._json(res, 403, { error: 'Wrong or expired code. Show a new code on the PC.' });
+      const body = await this._body(req);
+      const phone = this._phoneProtocol(req, body);
+      if (this._protocolTooNew(phone)) {
+        return this._json(res, 426, { error: 'This phone needs a newer AV Courier on the PC. Update AV Courier on the PC, then pair again.', protocol: PROTOCOL, protocolMin: PROTOCOL_MIN });
+      }
+      const r = this._pair(body);
+      if (r) { const d = this._devices.find((x) => x.id === r.deviceId); if (d) { d.protocol = phone.protocol; d.protocolMin = phone.protocolMin; this._save(); } }
+      return r ? this._json(res, 200, { ...r, protocol: PROTOCOL, protocolMin: PROTOCOL_MIN })
+        : this._json(res, 403, { error: 'Wrong or expired code. Show a new code on the PC.', protocol: PROTOCOL, protocolMin: PROTOCOL_MIN });
     }
 
     const device = this._auth(req);
-    if (!device) return this._json(res, 401, { error: 'Not paired' });
+    if (!device) return this._json(res, 401, { error: 'Not paired', protocol: PROTOCOL, protocolMin: PROTOCOL_MIN });
     device.lastSeen = this.now();
+    const phone = this._phoneProtocol(req);
+    if (phone.protocol != null) device.protocol = phone.protocol;
+    if (phone.protocolMin != null) device.protocolMin = phone.protocolMin;
+    if (this._protocolTooNew(phone)) {
+      return this._json(res, 426, { error: 'This phone needs a newer AV Courier on the PC. Update AV Courier on the PC.', protocol: PROTOCOL, protocolMin: PROTOCOL_MIN });
+    }
 
     switch (route) {
-      case 'GET /api/ping': return this._json(res, 200, { app: 'AV Courier', device: device.name });
+      case 'GET /api/ping': return this._json(res, 200, { app: 'AV Courier', device: device.name, protocol: PROTOCOL, protocolMin: PROTOCOL_MIN });
       case 'GET /api/state': return this._json(res, 200, this.state());
       case 'GET /api/events': return this._stream(req, res, device, url);
       case 'GET /api/catalog': return this._catalog(req, res);
@@ -438,7 +470,7 @@ class Remote extends EventEmitter {
         try { args = validatePhoneCall(method, body.args == null ? [] : body.args); }
         catch (e) { return this._json(res, 400, { error: e.message }); }
         if (AUDIT_CALLS.has(method)) this.log(`Phone (${device.name}): ${method}`);
-        try { return this._json(res, 200, { result: (await this.api[method](...args)) ?? null }); }
+        try { return this._json(res, 200, { result: (await this.api[method](...args)) ?? null, protocol: PROTOCOL, protocolMin: PROTOCOL_MIN }); }
         catch (e) { return this._json(res, 400, { error: e.message }); }
       }
       default: return this._json(res, 404, { error: 'No such route' });
@@ -454,7 +486,7 @@ class Remote extends EventEmitter {
       const lines = [JSON.stringify({ version: x.version, sheets: x.sheets, rows: x.rows.length }), ...x.rows.map((r) => JSON.stringify(r))];
       this._cat = { version, gz: zlib.gzipSync(lines.join('\n') + '\n') };
     }
-    res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Content-Encoding': 'gzip', 'Content-Length': this._cat.gz.length, 'X-Catalog-Version': String(version), 'Cache-Control': 'no-store' });
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Content-Encoding': 'gzip', 'Content-Length': this._cat.gz.length, 'X-Catalog-Version': String(version), 'Cache-Control': 'no-store', 'X-AVC-Protocol': String(PROTOCOL), 'X-AVC-Protocol-Min': String(PROTOCOL_MIN) });
     res.end(this._cat.gz);
   }
 
@@ -462,15 +494,16 @@ class Remote extends EventEmitter {
     const s = this.api.state();
     // The newest 200, whatever their state: the phone sorts them into Open, Maybe, In progress, Done, All.
     const open = s.requests.slice(0, 200);
-    return { version: s.version, queue: slimQueue(s.queue), requests: open.map(slimRequest), status: s.status, templates: s.templates, recentDest: s.settings?.recentDest || [], catalogVersion: s.catalog?.importedAt || 0,
+    return { version: s.version, protocol: PROTOCOL, protocolMin: PROTOCOL_MIN, queue: slimQueue(s.queue), requests: open.map(slimRequest), status: s.status, templates: s.templates, recentDest: s.settings?.recentDest || [], catalogVersion: s.catalog?.importedAt || 0,
       sends: (s.sends || []).map((x) => ({ id: x.id, status: x.status, to: x.to, route: x.route, error: x.error, context: x.context, actions: x.actions, updatedAt: x.updatedAt, nextRetryAt: x.nextRetryAt })),
       ignored: { verified: s.settings?.whatsapp?.verifiedChats || [], ignored: s.settings?.ignoredSenders || [] } };
   }
 
   // ------------------------------------------------------------ server-sent events
   _stream(req, res, device, url) {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
-    res.write(': hello\n\n');
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive',
+      'X-AVC-Protocol': String(PROTOCOL), 'X-AVC-Protocol-Min': String(PROTOCOL_MIN) });
+    res.write(`event: hello\ndata: ${JSON.stringify({ protocol: PROTOCOL, protocolMin: PROTOCOL_MIN })}\n\n`);
     // Newer phones connect with ?caps=claim: they are told a message is
     // available and claim it (POST /api/claim) before seeing its text, so
     // exactly one phone ever holds it. Older phones get the payload directly,
@@ -485,7 +518,7 @@ class Remote extends EventEmitter {
     // (same id: it must ack, not resend) plus queued messages nobody holds.
     for (const r of this.outbox.values()) {
       if (r.claimedBy === device.id && ['claimed', 'ambiguous'].includes(r.status)) {
-        this._write(client, 'send', { id: r.id, to: r.to, text: r.text, subject: r.subject, replay: true });
+        this._write(client, 'send', { id: r.id, to: r.to, text: r.text, subject: r.subject, attempt: (r.attempts || []).length || 1, replay: true, protocol: PROTOCOL });
       } else if (r.status === 'queued') {
         this._dispatch(r);
       }
@@ -625,7 +658,7 @@ class Remote extends EventEmitter {
     const offeredLongEnough = r.offeredAt && this.now() - r.offeredAt >= this.claimWaitMs;
     if (claimers.length && !(legacy.length && offeredLongEnough)) {
       r.offeredAt = r.offeredAt || this.now();
-      for (const c of claimers) this._write(c, 'send-available', { id: r.id, attempt: (r.attempts || []).length + 1 });
+      for (const c of claimers) this._write(c, 'send-available', { id: r.id, attempt: (r.attempts || []).length + 1, protocol: PROTOCOL });
       clearTimeout(r._claimTimer);
       if (legacy.length) {
         r._claimTimer = setTimeout(() => this._dispatch(r), this.claimWaitMs);
@@ -636,7 +669,7 @@ class Remote extends EventEmitter {
     const pick = legacy.find((c) => c.device.id !== this._lastDispatchDevice) || legacy[0] || [...this.clients][0];
     this._lease(r, pick.device);
     this._lastDispatchDevice = pick.device.id;
-    this._write(pick, 'send', { id: r.id, to: r.to, text: r.text, subject: r.subject, attempt: r.attempts.length });
+    this._write(pick, 'send', { id: r.id, to: r.to, text: r.text, subject: r.subject, attempt: r.attempts.length, protocol: PROTOCOL });
     return true;
   }
 
@@ -669,15 +702,15 @@ class Remote extends EventEmitter {
     if (!r) return { statusCode: 404, body: { ok: false, error: 'Unknown message' } };
     if (r.status === 'queued') {
       this._lease(r, device);
-      return { body: { ok: true, id: r.id, to: r.to, text: r.text, subject: r.subject, attempt: r.attempts.length } };
+      return { body: { ok: true, id: r.id, to: r.to, text: r.text, subject: r.subject, attempt: r.attempts.length, protocol: PROTOCOL } };
     }
     if (r.claimedBy === device.id && ['claimed', 'ambiguous'].includes(r.status)) {
       // Same phone again (reconnect): same payload, same id. It must
       // deduplicate on id+attempt and ack, not send a second copy.
-      return { body: { ok: true, id: r.id, to: r.to, text: r.text, subject: r.subject, attempt: r.attempts.length, replay: true } };
+      return { body: { ok: true, id: r.id, to: r.to, text: r.text, subject: r.subject, attempt: r.attempts.length, replay: true, protocol: PROTOCOL } };
     }
     if (['sent', 'opened-unconfirmed', 'tap-to-send-pending', 'failed', 'cancelled'].includes(r.status)) {
-      return { body: { ok: true, id: r.id, status: r.status, alreadyHandled: true } };
+      return { body: { ok: true, id: r.id, status: r.status, attempt: (r.attempts || []).length, alreadyHandled: true, protocol: PROTOCOL } };
     }
     return { statusCode: 409, body: { ok: false, error: 'Another phone already took this message', status: r.status } };
   }
@@ -704,11 +737,22 @@ class Remote extends EventEmitter {
       return { ok: false, error: 'This message was claimed by another phone', status: r.status };
     }
     const route = typeof body.route === 'string' ? body.route.slice(0, 40) : 'phone';
-    const status = body.ok === false ? 'failed'
-      : (['sent', 'opened-unconfirmed', 'tap-to-send-pending', 'failed'].includes(body.status) ? body.status : statusForRoute(route));
+    // Protocol v2 phones report a distinct state ('state', also accepted as
+    // 'status'); it wins over the legacy ok flag, under which opened /
+    // tap-to-send (ok: false) used to be misread as a definite failure.
+    const reported = ['sent', 'opened-unconfirmed', 'tap-to-send-pending', 'failed'].includes(body.status) ? body.status
+      : ['sent', 'opened-unconfirmed', 'tap-to-send-pending', 'failed'].includes(body.state) ? body.state : null;
+    const status = reported || (body.ok === false ? 'failed' : statusForRoute(route));
     if (['sent', 'opened-unconfirmed', 'tap-to-send-pending', 'failed', 'cancelled'].includes(r.status)) {
-      return { ok: r.status === status, duplicate: true, status: r.status,
+      return { ok: r.status === status, duplicate: true, status: r.status, attempt: (r.attempts || []).length, protocol: PROTOCOL,
         ...(r.status === status ? {} : { error: `Already recorded as ${r.status}` }) };
+    }
+    // An acknowledgement for an earlier attempt must not resolve a newer
+    // (forced) attempt that is still in flight.
+    const ackAttempt = Number.isInteger(body.attempt) ? body.attempt : null;
+    if (ackAttempt != null && r.attempts.length && ackAttempt !== r.attempts.length) {
+      this.log(`Phone acknowledgement for ${r.id} attempt ${ackAttempt} ignored: attempt ${r.attempts.length} is current`);
+      return { ok: false, error: 'Acknowledgement for an earlier attempt', status: r.status, attempt: r.attempts.length, protocol: PROTOCOL };
     }
     clearTimeout(r._leaseTimer);
     r.status = status;
@@ -721,10 +765,10 @@ class Remote extends EventEmitter {
     if (a && a.outcome === 'claimed') { a.outcome = status; a.route = route; a.ackedAt = this.now(); }
     this._saveOutbox();
     // Tell other phones only that it is handled (no text): they can drop it.
-    for (const c of this.clients) if (c.device.id !== device.id) this._write(c, 'sent', { id: r.id, status });
+    for (const c of this.clients) if (c.device.id !== device.id) this._write(c, 'sent', { id: r.id, status, attempt: r.attempts.length, protocol: PROTOCOL });
     this._settleWaiters(r);
     this._notifyOutcome(r);
-    return { ok: true, status };
+    return { ok: true, status, attempt: r.attempts.length, protocol: PROTOCOL };
   }
 
   // Manual decisions from the PC (notifier mark-sent / mark-failed / cancel)
@@ -749,4 +793,4 @@ class Remote extends EventEmitter {
   }
 }
 
-module.exports = { Remote, isLan, isTailscale, lanAddresses, PHONE_CALLS, validatePhoneCall };
+module.exports = { Remote, isLan, isTailscale, lanAddresses, PHONE_CALLS, validatePhoneCall, PROTOCOL, PROTOCOL_MIN };

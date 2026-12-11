@@ -203,7 +203,7 @@ test('phone channel: unconfirmed messages time out as ambiguous and stay in the 
   // never handed to another phone and a late ack can still resolve it.
   assert.equal(r.outbox.get('send-1').status, 'ambiguous');
   const late = r._sent({ id: 'send-1', ok: true, route: 'phone-reply' }, r._devices[0]);
-  assert.deepEqual(late, { ok: true, status: 'sent' });
+  assert.deepEqual(late, { ok: true, status: 'sent', attempt: 1, protocol: 2 });
   assert.equal(r.outbox.get('send-1').status, 'sent');
   // A duplicate ack is idempotent; a conflicting one does not rewrite it.
   assert.equal(r._sent({ id: 'send-1', ok: true, route: 'phone-reply' }, r._devices[0]).duplicate, true);
